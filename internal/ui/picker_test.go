@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -110,6 +111,82 @@ func TestTargetTreeShowsWorkspaceTabPane(t *testing.T) {
 		leaf.tab != "w1:t1" || leaf.workspace != "w1" {
 		t.Fatalf("cursor row = %+v", leaf)
 	}
+}
+
+func TestSendReplacesAClosedOrMissingRexTargetBeforeDispatch(t *testing.T) {
+	const host = "rex:host"
+	for _, tc := range []struct {
+		name   string
+		status model.Status
+		target model.Target
+	}{
+		{name: "closed popup", status: model.StatusFailed, target: model.Target{Session: host, Workspace: "w1", Tab: "w1:t1", Pane: "block:old-popup"}},
+		{name: "no target", status: model.StatusDraft},
+		{name: "own popup", status: model.StatusDraft, target: model.Target{Session: host, Workspace: "w1", Tab: "w1:t1", Pane: "block:outbox"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, st, fake := newTestModel(t, 100, 28)
+			fake.Session = host
+			fake.Panes = []herdr.Pane{
+				{ID: "block:work", WorkspaceID: "w1", TabID: "w1:t1", Label: "Work"},
+				{ID: "block:outbox", WorkspaceID: "w1", TabID: "w1:t1", Label: "Outbox", Focused: true},
+			}
+			m.provider.(*LocalProvider).Engine.Backend = rexPickerTestBackend{fake}
+			m.snapshot, _ = fake.Snapshot(context.Background())
+			m.popupPane = host + "/block:outbox"
+			m.filter.Status = filterDraft
+			msg := &model.Message{Content: "review me", Status: tc.status, Target: tc.target, Trigger: model.Trigger{Kind: model.TriggerManual}}
+			if tc.status == model.StatusFailed {
+				msg.LastError = "old pane closed"
+			}
+			draft, err := st.Create(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.reload(t)
+			pressRune(t, m, 's')
+			if m.mode != modeTargetPicker || m.picker.target != draft.ID {
+				t.Fatalf("first s should open the selected draft's picker, got mode %v and notice %q", m.mode, m.notice)
+			}
+			for _, item := range m.picker.treeItems {
+				if item.key == m.popupPane {
+					t.Fatal("the outbox popup is present as a destination")
+				}
+			}
+			press(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+			if saved, err := st.Get(draft.ID); err != nil || saved.Target != tc.target {
+				t.Fatalf("cancel changed the target: %+v, %v", saved, err)
+			}
+			pressRune(t, m, 's')
+			putCursorOn(t, m, host+"/block:work")
+			pressEnter(t, m)
+			if got := m.selected(); got == nil || got.ID != draft.ID || got.Target.Pane != "block:work" || got.LastError != "" {
+				t.Fatalf("replacement target row is no longer selected: %+v", got)
+			}
+			if len(fake.Sends()) != 0 {
+				t.Fatal("selecting the target sent the draft")
+			}
+			cmd := pressRune(t, m, 's')
+			if cmd == nil {
+				t.Fatal("second s did not send")
+			}
+			m.Update(cmd())
+			sends := fake.Sends()
+			if len(sends) != 1 || sends[0].PaneID != "block:work" {
+				t.Fatalf("dispatch = %+v, want one send to the replacement block", sends)
+			}
+		})
+	}
+}
+
+type rexPickerTestBackend struct{ *herdr.Fake }
+
+func (b rexPickerTestBackend) Send(ctx context.Context, qualified, text string) (herdr.SendResult, error) {
+	host, pane := herdr.SplitQualified(qualified)
+	if host != b.Session {
+		return herdr.SendResult{}, fmt.Errorf("unexpected target host %q", host)
+	}
+	return b.Fake.Send(ctx, pane, text)
 }
 
 func TestTreeGroupToggleOpensTabsThenPanes(t *testing.T) {

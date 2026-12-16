@@ -23,10 +23,17 @@ type multiSession struct {
 	t     *testing.T
 	live  *herdr.Fake
 	quiet *herdr.Fake
-	sent  []herdr.FakeSend
+	// remote is a saved SSH machine's topology: the same Fake, stamped with the
+	// machine's roster name.
+	remote *herdr.Fake
+	sent   []herdr.FakeSend
 	// primaryErr, when set, is why the primary session could not be read this
 	// round.
 	primaryErr string
+	// machinePending models a remote read still running: the machine's panes are
+	// not in this round's snapshot, and its row says so without claiming the host
+	// refused.
+	machinePending bool
 }
 
 func newMultiSession(t *testing.T) *multiSession {
@@ -41,7 +48,12 @@ func newMultiSession(t *testing.T) *multiSession {
 	quiet.Workspaces = []herdr.Workspace{{ID: "w1", Label: "笔记"}}
 	quiet.AddPane(herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", TabID: "w1:t1", AgentStatus: herdr.StatusUnknown})
 
-	return &multiSession{t: t, live: live, quiet: quiet}
+	machine := herdr.NewFake()
+	machine.Session = herdr.MachineSessionName("m1")
+	machine.Workspaces = []herdr.Workspace{{ID: "w1", Label: "gei-app"}}
+	machine.AddPane(herdr.Pane{ID: "w1:p1", WorkspaceID: "w1", TabID: "w1:t1", Agent: "qodercli", AgentStatus: herdr.StatusWorking})
+
+	return &multiSession{t: t, live: live, quiet: quiet, remote: machine}
 }
 
 func (m *multiSession) Name() string                { return "herdr-multi-test" }
@@ -56,7 +68,11 @@ func (m *multiSession) Snapshot(ctx context.Context) (*herdr.Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &herdr.Snapshot{
+	c, err := m.remote.Snapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snap := &herdr.Snapshot{
 		Primary:    "default",
 		Workspaces: append(append([]herdr.Workspace{}, a.Workspaces...), b.Workspaces...),
 		Tabs:       append(append([]herdr.Tab{}, a.Tabs...), b.Tabs...),
@@ -69,7 +85,20 @@ func (m *multiSession) Snapshot(ctx context.Context) (*herdr.Snapshot, error) {
 		// A session hosting no agents reports no roster, so there is no sequence
 		// from which to prove a completion. That is about `note` alone.
 		SeqUnavailable: map[string]string{"note": "fake: no agent roster"},
-	}, nil
+	}
+	// The machine row: named by profile id, labelled by host, and holding nothing
+	// from that host until its read answers.
+	machine := herdr.Session{Name: c.Primary, Label: "mac-mini", Machine: "m1", Running: true}
+	if m.machinePending {
+		machine.Err = "远程机器仍在读取中"
+		machine.Pending = true
+	} else {
+		snap.Workspaces = append(snap.Workspaces, c.Workspaces...)
+		snap.Tabs = append(snap.Tabs, c.Tabs...)
+		snap.Panes = append(snap.Panes, c.Panes...)
+	}
+	snap.Sessions = append(snap.Sessions, machine)
+	return snap, nil
 }
 
 // Send records the id it was handed. Routing is the point: a backend serving
@@ -82,6 +111,8 @@ func (m *multiSession) Send(ctx context.Context, paneID, text string) (herdr.Sen
 		return m.live.Send(ctx, bare, text)
 	case "note":
 		return m.quiet.Send(ctx, bare, text)
+	case herdr.MachineSessionName("m1"):
+		return m.remote.Send(ctx, bare, text)
 	}
 	return herdr.SendResult{}, &herdr.CLIError{Code: "server_not_running", Message: "session " + session + " is not running"}
 }
@@ -304,5 +335,47 @@ func TestMissingAgentSeqIsPerSession(t *testing.T) {
 	}
 	if got := f.get(primary.ID); got.Status != model.StatusSent {
 		t.Fatalf("primary status = %v, want sent", got.Status)
+	}
+}
+
+// A saved machine whose read has not answered yet has no verified pane this round.
+// That is the same hold an unreadable session gets — silent, and never a delivery
+// verdict — because "the SSH read is still running" says nothing about whether the
+// message would have arrived. The row says 读取中 rather than 读取失败 so the tree
+// does not send the user off to fix a host that is merely slow.
+func TestMachineReadPendingHoldsQuietlyThenRecovers(t *testing.T) {
+	f := multiFixtureFor(t)
+	machine := model.Target{
+		Session: herdr.MachineSessionName("m1"), Workspace: "w1", Pane: "w1:p1",
+	}
+	m := f.arm(f.add("远程排队\n", machine, model.TriggerAfterCompletion))
+	f.be.machinePending = true
+
+	var seen []Event
+	for i := 0; i < 5; i++ {
+		seen = append(seen, f.step(time.Second)...)
+	}
+	if len(f.be.sent) != 0 {
+		t.Fatalf("sent into a machine with no verified pane: %v", f.be.sent)
+	}
+	if n := countKind(seen, EventFailed); n != 0 {
+		t.Fatalf("a pending machine became %d delivery failures", n)
+	}
+	if n := countKind(seen, EventDeferred); n != 0 {
+		t.Fatalf("a pending machine announced itself %d times, want silence", n)
+	}
+	if got := f.get(m.ID); got.Status != model.StatusWaiting {
+		t.Fatalf("status = %v, want the message still waiting", got.Status)
+	}
+
+	// Once the read lands, the completion edge is catchable like any local one.
+	f.be.machinePending = false
+	f.be.remote.SetStatus("w1:p1", herdr.StatusIdle)
+	for i := 0; i < 12 && len(f.be.sent) == 0; i++ {
+		f.step(time.Second)
+	}
+	want := herdr.MachineSessionName("m1") + "/w1:p1"
+	if len(f.be.sent) != 1 || f.be.sent[0].PaneID != want {
+		t.Fatalf("the machine message never recovered: %v, want %q", f.be.sent, want)
 	}
 }

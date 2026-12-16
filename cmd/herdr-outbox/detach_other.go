@@ -7,8 +7,10 @@ import (
 	"syscall"
 )
 
-func detachProcess(cmd *exec.Cmd) {
+func startDetached(newCmd func() *exec.Cmd) error {
+	cmd := newCmd()
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
+	return cmd.Start()
 }

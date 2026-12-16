@@ -1,5 +1,5 @@
 // Command herdr-outbox is a keyboard driven outbox for messages destined for the
-// agents herdr is running.
+// agents running in Herdr or Rex terminals.
 package main
 
 import (
@@ -24,6 +24,7 @@ import (
 	"herdr-outbox/internal/config"
 	"herdr-outbox/internal/herdr"
 	"herdr-outbox/internal/model"
+	"herdr-outbox/internal/rex"
 	"herdr-outbox/internal/scheduler"
 	"herdr-outbox/internal/server"
 	"herdr-outbox/internal/store"
@@ -31,14 +32,17 @@ import (
 )
 
 // var, not const: `make build` stamps it with -X main.version.
-var version = "0.1.0"
+var version = "v0.6.0"
 
 type globalOptions struct {
-	Dir      string
-	Session  string
-	Bin      string
-	DryRun   bool
-	Interval time.Duration
+	Dir        string
+	Backend    string
+	Session    string
+	Bin        string
+	RexServer  string
+	OriginPane string
+	DryRun     bool
+	Interval   time.Duration
 }
 
 func main() {
@@ -48,7 +52,7 @@ func main() {
 	}
 }
 
-const usageText = `herdr-outbox — herdr 代理的消息队列 / 发件箱
+const usageText = `herdr-outbox — Herdr / Rex 消息发件箱
 
 用法:
   herdr-outbox server              启动后台服务
@@ -61,27 +65,33 @@ const usageText = `herdr-outbox — herdr 代理的消息队列 / 发件箱
   herdr-outbox arm <id> <触发>     manual | completion | 20m | 2026-09-17 02:00
   herdr-outbox target <id> <面板>  指定目标面板 (wK:p1, qodercli-1)
   herdr-outbox log [n]             查看调度日志
-  herdr-outbox panes               列出 herdr 工作区和面板
-  herdr-outbox doctor              检查 herdr 连接和路径
+  herdr-outbox panes               列出后端的活跃面板
+  herdr-outbox doctor              检查后端连接和路径
   herdr-outbox config              查看配置
-  herdr-outbox config editor <模式>  builtin (TUI 内编辑) | external ($EDITOR)
+  herdr-outbox config editor <模式>  builtin (普通编辑) | vim (GoEditor) | external ($EDITOR)
   herdr-outbox update              更新到最新版本
   herdr-outbox uninstall [--data]  卸载程序
   herdr-outbox version             显示版本 (--version, -V)
 
 选项:
   --dir PATH          消息目录 (或 $HERDR_OUTBOX_DIR)
-  --session NAME      herdr 会话
-  --bin PATH          herdr 可执行文件 (或 $HERDR_BIN)
-  --dry-run           使用内存模拟 herdr；不实际发送
+  --backend NAME      herdr 或 rex；在 Rex block 内自动选择 rex
+  --session NAME      Herdr 主会话或 Rex 默认焦点会话
+  --rex-server HOST   Rex 服务端地址或已保存的主机名 (或 $REX_SERVER)
+  --origin-pane ID    Rex 浮窗来源 block 的完整 ID
+  --bin PATH          后端 CLI 路径 (或 $HERDR_BIN、$REX_BIN)
+  --dry-run           使用内存模拟后端；不实际发送
   --interval DURATION 调度间隔，默认 1s
 `
 
 func run(argv []string) error {
 	var opts globalOptions
 	tail := parseGlobalFlags(argv, &opts)
+	if err := opts.selectBackend(); err != nil {
+		return err
+	}
 
-	dir, err := resolveDir(opts.Dir)
+	dir, err := resolveDir(opts)
 	if err != nil {
 		return err
 	}
@@ -146,7 +156,13 @@ func parseGlobalFlags(argv []string, opts *globalOptions) []string {
 		cmd   string
 		strip = argv
 	)
-	for i, a := range argv {
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		switch a {
+		case "--dir", "-dir", "--backend", "-backend", "--session", "-session", "--bin", "-bin", "--rex-server", "-rex-server", "--origin-pane", "-origin-pane", "--interval", "-interval":
+			i++
+			continue
+		}
 		if knownCommands[a] {
 			cmd = a
 			strip = append(append([]string{}, argv[:i]...), argv[i+1:]...)
@@ -168,19 +184,45 @@ func newFlagSet(opts *globalOptions) *flag.FlagSet {
 	fs := flag.NewFlagSet("herdr-outbox", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.StringVar(&opts.Dir, "dir", "", "message directory")
-	fs.StringVar(&opts.Session, "session", "", "herdr session")
-	fs.StringVar(&opts.Bin, "bin", "", "herdr executable")
+	fs.StringVar(&opts.Backend, "backend", "", "workspace backend: herdr or rex")
+	fs.StringVar(&opts.Session, "session", "", "default session")
+	fs.StringVar(&opts.Bin, "bin", "", "backend executable")
+	fs.StringVar(&opts.RexServer, "rex-server", "", "Rex server address or host label")
+	fs.StringVar(&opts.OriginPane, "origin-pane", "", "block that opened the Rex popup")
 	fs.BoolVar(&opts.DryRun, "dry-run", false, "use the in-memory fake backend")
 	fs.DurationVar(&opts.Interval, "interval", time.Second, "scheduler tick")
 	fs.Usage = func() { fmt.Print(usageText) }
 	return fs
 }
 
-func resolveDir(flagDir string) (string, error) {
-	if strings.TrimSpace(flagDir) != "" {
-		return filepath.Abs(flagDir)
+func (opts *globalOptions) selectBackend() error {
+	if opts.Backend == "" {
+		opts.Backend = "herdr"
+		if opts.RexServer != "" || opts.OriginPane != "" || strings.TrimSpace(os.Getenv("REX_BLOCK")) != "" {
+			opts.Backend = rex.Name
+		}
 	}
-	return store.DefaultDir()
+	if opts.Backend != rex.Name && opts.Backend != "herdr" {
+		return fmt.Errorf("未知后端 %q；可用值为 herdr 和 rex", opts.Backend)
+	}
+	if opts.RexServer != "" && opts.Backend != rex.Name {
+		return fmt.Errorf("--rex-server 需要 Rex 后端")
+	}
+	if opts.OriginPane != "" && opts.Backend != rex.Name {
+		return fmt.Errorf("--origin-pane 需要 Rex 后端")
+	}
+	return nil
+}
+
+func resolveDir(opts globalOptions) (string, error) {
+	if strings.TrimSpace(opts.Dir) != "" {
+		return filepath.Abs(opts.Dir)
+	}
+	dir, err := store.DefaultDir()
+	if err == nil && opts.Backend == rex.Name && strings.TrimSpace(os.Getenv("HERDR_OUTBOX_DIR")) == "" {
+		dir += "-rex"
+	}
+	return dir, err
 }
 
 func buildBackend(opts globalOptions) (herdr.Backend, error) {
@@ -191,6 +233,9 @@ func buildBackend(opts globalOptions) (herdr.Backend, error) {
 		fake.Workspaces = []herdr.Workspace{{ID: "w1", Label: "dryrun", Focused: true}}
 		fake.Panes[0].Focused = true
 		return fake, nil
+	}
+	if opts.Backend == rex.Name {
+		return rex.New(opts.Bin, opts.RexServer, opts.Session)
 	}
 	bin := opts.Bin
 	if bin == "" {
@@ -293,6 +338,9 @@ func serverStatus(dir string) error {
 	}
 	fmt.Printf("服务运行中 %s\n", base)
 	fmt.Printf("  后端:   %s\n", status.Backend)
+	if status.ServerSelector != "" {
+		fmt.Printf("  Rex 主机: %s\n", status.ServerSelector)
+	}
 	fmt.Printf("  目录:   %s\n", status.Dir)
 	fmt.Printf("  运行:   %s\n", status.Uptime)
 	fmt.Printf("  消息:   %d\n", status.Messages)
@@ -311,10 +359,24 @@ func connectClient(dir string) *client.Client {
 	return client.New(base)
 }
 
-func requireClient(dir string) (*client.Client, error) {
+func requireClient(dir string, opts globalOptions) (*client.Client, error) {
 	c := connectClient(dir)
 	if c == nil {
 		return nil, fmt.Errorf("服务未运行；请先执行 `herdr-outbox server`")
+	}
+	status, err := c.Status(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if !opts.DryRun && (opts.Backend == rex.Name) != (status.Backend == rex.Name) {
+		return nil, fmt.Errorf("此目录的服务后端是 %s，当前选择是 %s；请使用对应的 --dir 或切换服务", status.Backend, opts.Backend)
+	}
+	selector := opts.RexServer
+	if selector == "" && opts.Backend == rex.Name {
+		selector = strings.TrimSpace(os.Getenv("REX_SERVER"))
+	}
+	if selector != "" && !opts.DryRun && status.ServerSelector != selector {
+		return nil, fmt.Errorf("此目录服务的 Rex 主机为 %q，当前请求 %q；请使用对应的 --dir 或切换服务", status.ServerSelector, selector)
 	}
 	return c, nil
 }
@@ -323,7 +385,7 @@ func runTUIViaClient(dir string, opts globalOptions) error {
 	if err := ensureServer(dir, opts); err != nil {
 		return err
 	}
-	c, err := requireClient(dir)
+	c, err := requireClient(dir, opts)
 	if err != nil {
 		return err
 	}
@@ -331,7 +393,16 @@ func runTUIViaClient(dir string, opts globalOptions) error {
 	if err != nil {
 		return err
 	}
-	m := ui.New(ui.Options{Provider: c, Poll: opts.Interval, Editor: cfg.ResolveEditor(), StatePath: filepath.Join(dir, "state.json")})
+	launch, err := launchContext(context.Background(), opts)
+	if err != nil {
+		return err
+	}
+	uiOpts := ui.Options{Provider: c, Poll: opts.Interval, Editor: cfg.ResolveEditor(),
+		StatePath: filepath.Join(dir, "state.json"), Launch: launch}
+	if !opts.DryRun {
+		uiOpts.Backend = opts.Backend
+	}
+	m := ui.New(uiOpts)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		return err
@@ -340,6 +411,30 @@ func runTUIViaClient(dir string, opts globalOptions) error {
 		fmt.Println("消息目录: " + dir)
 	}
 	return nil
+}
+
+func launchContext(ctx context.Context, opts globalOptions) (ui.PaneContext, error) {
+	if opts.Backend != rex.Name || opts.DryRun {
+		return ui.PaneContext{
+			Pane:        strings.TrimSpace(os.Getenv("HERDR_PANE_ID")),
+			FollowFocus: os.Getenv("HERDR_ENV") == "1",
+		}, nil
+	}
+	if opts.OriginPane == "" && strings.TrimSpace(os.Getenv("REX_BLOCK")) == "" {
+		return ui.PaneContext{}, nil
+	}
+	backend, err := rex.New(opts.Bin, opts.RexServer, opts.Session)
+	if err != nil {
+		return ui.PaneContext{}, err
+	}
+	pane, err := backend.LaunchPane(ctx, opts.OriginPane)
+	if err != nil && opts.OriginPane != "" {
+		return ui.PaneContext{}, err
+	}
+	if pane.Floating || err != nil {
+		return ui.PaneContext{Pane: pane.Origin, PopupPane: pane.Current, Pinned: true}, nil
+	}
+	return ui.PaneContext{Pane: pane.Current, Pinned: true}, nil
 }
 
 // ensureServer starts a background server if none is running.
@@ -372,7 +467,10 @@ func startBackgroundServer(dir string, opts globalOptions) error {
 	if err != nil {
 		exe = os.Args[0]
 	}
-	args := []string{"--dir", dir, "server"}
+	args := []string{"--dir", dir, "--backend", opts.Backend, "server"}
+	if opts.RexServer != "" {
+		args = append([]string{"--rex-server", opts.RexServer}, args...)
+	}
 	if opts.DryRun {
 		args = append([]string{"--dry-run"}, args...)
 	}
@@ -386,27 +484,23 @@ func startBackgroundServer(dir string, opts globalOptions) error {
 		args = append([]string{"--interval", opts.Interval.String()}, args...)
 	}
 
-	cmd := exec.Command(exe, args...)
-	cmd.Dir = dir
-	detachProcess(cmd)
-	// Redirect all standard streams to prevent any console attachment.
-	cmd.Stdin = nil
-	// Redirect output to a log file so the background server doesn't pollute
-	// the TUI's terminal.
+	// Keep the service's streams independent of the TUI's terminal.
 	logPath := filepath.Join(dir, "server.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err == nil {
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
-	} else {
-		// If we can't create a log file, discard output to prevent console creation.
-		devNull, _ := os.Open(os.DevNull)
-		if devNull != nil {
-			cmd.Stdout = devNull
-			cmd.Stderr = devNull
-		}
+	if err != nil {
+		logFile, _ = os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	}
-	return cmd.Start()
+	if logFile != nil {
+		defer logFile.Close()
+	}
+	return startDetached(func() *exec.Cmd {
+		cmd := exec.Command(exe, args...)
+		cmd.Dir = dir
+		if logFile != nil {
+			cmd.Stdout, cmd.Stderr = logFile, logFile
+		}
+		return cmd
+	})
 }
 
 func runList(dir string, args []string, opts globalOptions) error {
@@ -493,7 +587,7 @@ func statusMark(s model.Status) string {
 }
 
 func runNew(dir string, args []string, opts globalOptions) error {
-	c, err := requireClient(dir)
+	c, err := requireClient(dir, opts)
 	if err != nil {
 		return err
 	}
@@ -516,7 +610,7 @@ func runNew(dir string, args []string, opts globalOptions) error {
 }
 
 func runSend(dir string, args []string, opts globalOptions) error {
-	c, err := requireClient(dir)
+	c, err := requireClient(dir, opts)
 	if err != nil {
 		return err
 	}
@@ -559,7 +653,7 @@ func runSend(dir string, args []string, opts globalOptions) error {
 }
 
 func runArm(dir string, args []string, opts globalOptions) error {
-	c, err := requireClient(dir)
+	c, err := requireClient(dir, opts)
 	if err != nil {
 		return err
 	}
@@ -580,7 +674,7 @@ func runArm(dir string, args []string, opts globalOptions) error {
 		if err != nil {
 			return err
 		}
-		baseline := "未记录基线，herdr 恢复后会自动补上"
+		baseline := "未记录基线，后端恢复后会自动补上"
 		if m.BaselineSet {
 			baseline = fmt.Sprintf("基线序号 %d", m.BaselineSeq)
 		}
@@ -600,7 +694,7 @@ func runArm(dir string, args []string, opts globalOptions) error {
 }
 
 func runTarget(dir string, args []string, opts globalOptions) error {
-	c, err := requireClient(dir)
+	c, err := requireClient(dir, opts)
 	if err != nil {
 		return err
 	}
@@ -674,8 +768,9 @@ func runPanes(dir string, opts globalOptions) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), paneCommandTimeout)
 	defer cancel()
+	waitForMachines(backend, paneCommandTimeout)
 	snap, err := backend.Snapshot(ctx)
 	if err != nil {
 		return err
@@ -684,19 +779,36 @@ func runPanes(dir string, opts globalOptions) error {
 	return nil
 }
 
+// paneCommandTimeout bounds a one-shot topology command: long enough that a saved
+// machine answering over SSH is still in the output, since what this prints is
+// exactly the list a user came to read.
+const paneCommandTimeout = 20 * time.Second
+
+// waitForMachines tells a one-shot command's backend to wait for remote machines
+// instead of refreshing them in the background. The server must not wait — a host
+// that takes seconds would delay the first paint of the tree and the scope that
+// follows the focused pane — but `panes` and `doctor` print this one snapshot and
+// exit, so omitting a slow machine from them would be a hole in the answer.
+func waitForMachines(backend herdr.Backend, d time.Duration) {
+	if w, ok := backend.(herdr.MachineWaiter); ok {
+		w.WaitForMachines(d)
+	}
+}
+
 // printWorkspacesAndPanes lists the topology as the same session / workspace /
 // tab / pane path the TUI shows, each level named by its title. A pane's id is
 // printed only as a trailing handle when it has no title at all, so a bare shell
 // can still be addressed on the command line.
 func printWorkspacesAndPanes(snap *herdr.Snapshot) {
 	for _, s := range snap.Sessions {
-		name := s.Name
-		if name == "" {
-			name = "herdr"
-		}
+		name := s.Display()
 		current := ""
 		if s.Name == snap.Primary {
 			current = " (主会话)"
+		}
+		kind := ""
+		if s.Remote() {
+			kind = " [ssh]"
 		}
 		state := ""
 		switch {
@@ -705,7 +817,7 @@ func printWorkspacesAndPanes(snap *herdr.Snapshot) {
 		case !s.Running:
 			state = "  未运行"
 		}
-		fmt.Printf("会话 %s%s%s\n", name, current, state)
+		fmt.Printf("会话 %s%s%s%s\n", name, kind, current, state)
 		for _, w := range snap.Workspaces {
 			if w.Session != s.Name {
 				continue
@@ -760,16 +872,27 @@ func runDoctor(dir string, opts globalOptions) error {
 	}
 	fmt.Println("后端:   " + backend.Name())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), paneCommandTimeout)
 	defer cancel()
+	// Before Probe: it reads the same snapshot, and a machine left out of it would
+	// read as a healthy host that does not exist.
+	waitForMachines(backend, paneCommandTimeout)
 	if err := backend.Probe(ctx); err != nil {
-		return fmt.Errorf("herdr 探测失败: %w", err)
+		return fmt.Errorf("%s 探测失败: %w", backend.Name(), err)
+	}
+	if rexBackend, ok := backend.(*rex.Backend); ok {
+		if pane, _ := rexBackend.LaunchPane(ctx, opts.OriginPane); pane.Current != "" {
+			fmt.Println("当前 Rex pane: " + pane.Current)
+			if pane.Origin != "" {
+				fmt.Println("浮窗来源 pane: " + pane.Origin)
+			}
+		}
 	}
 	snap, err := backend.Snapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("快照失败: %w", err)
 	}
-	fmt.Printf("herdr:    %d 个会话, %d 个工作区, %d 个标签, %d 个面板\n",
+	fmt.Printf("拓扑:     %d 个顶层节点, %d 个工作区, %d 个标签, %d 个面板\n",
 		len(snap.Sessions), len(snap.Workspaces), len(snap.Tabs), len(snap.Panes))
 	for _, s := range snap.Sessions {
 		switch {
@@ -839,13 +962,13 @@ func runConfig(dir string, args []string) error {
 		return nil
 	}
 	if args[0] != "editor" || len(args) < 2 {
-		return fmt.Errorf("用法: herdr-outbox config [editor <builtin|external>]")
+		return fmt.Errorf("用法: herdr-outbox config [editor <builtin|vim|external>]")
 	}
 	mode := config.EditorMode(strings.ToLower(strings.TrimSpace(args[1])))
 	switch mode {
-	case config.EditorBuiltin, config.EditorExternal:
+	case config.EditorBuiltin, config.EditorVim, config.EditorExternal:
 	default:
-		return fmt.Errorf("editor 只能是 builtin 或 external，得到 %q", args[1])
+		return fmt.Errorf("editor 只能是 builtin、vim 或 external，得到 %q", args[1])
 	}
 	cfg, err := config.Load(dir)
 	if err != nil {
@@ -861,6 +984,9 @@ func runConfig(dir string, args []string) error {
 }
 
 func editorModeHint(mode config.EditorMode) string {
+	if mode == config.EditorVim {
+		return "在 TUI 内使用 GoEditor Vim 模式"
+	}
 	if mode == config.EditorExternal {
 		return "使用 $EDITOR 外部编辑器"
 	}

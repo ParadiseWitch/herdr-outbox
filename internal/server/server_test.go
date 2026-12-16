@@ -46,6 +46,7 @@ func TestSnapshotCarriesTheTabLevel(t *testing.T) {
 	fake.Sessions = []herdr.Session{
 		{Name: "default", Running: true, Default: true, FocusedPane: "w1:p1"},
 		{Name: "note", Running: false, Socket: `\\.\pipe\note`},
+		{Name: "ssh:d2a66", Label: "192.168.6.153", Machine: "d2a66", Running: true},
 	}
 	if err := srv.Start(ctx); err != nil {
 		t.Fatal(err)
@@ -61,17 +62,26 @@ func TestSnapshotCarriesTheTabLevel(t *testing.T) {
 	if tab.ID != "w1:t1" || tab.Display() != "代码" || tab.PaneCount != 1 || tab.WorkspaceID != "w1" {
 		t.Fatalf("tab lost fields across the wire: %+v", tab)
 	}
-	if snap.Primary != "default" || len(snap.Sessions) != 2 {
+	if snap.Primary != "default" || len(snap.Sessions) != 3 {
 		t.Fatalf("roster across the wire = %q %+v", snap.Primary, snap.Sessions)
 	}
 	stopped := snap.Sessions[1]
 	if stopped.Name != "note" || stopped.Running || stopped.Socket == "" {
 		t.Fatalf("stopped session lost its state across the wire: %+v", stopped)
 	}
+	// A saved machine has to cross the wire with both its routing id and its label:
+	// drop one and a remote TUI either loses the row or cannot address it.
+	machine := snap.Sessions[2]
+	if !machine.Remote() || machine.Machine != "d2a66" || machine.Label != "192.168.6.153" {
+		t.Fatalf("machine row across the wire = %+v", machine)
+	}
+	if machine.Display() != "192.168.6.153" {
+		t.Fatalf("machine display = %q; want the label", machine.Display())
+	}
 	// The client rebuilds the tree from these, so a session that reads as running
 	// would offer a target herdr cannot write to.
 	if !snap.MultiSession() {
-		t.Fatal("a two-session roster arrived as a single session")
+		t.Fatal("a three-session roster arrived as a single session")
 	}
 }
 

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"slices"
 	"strconv"
 
 	"github.com/atotto/clipboard"
@@ -26,6 +27,8 @@ type picker struct {
 	cursor int
 	// target is the message id being changed.
 	target string
+	// forSend keeps the selected message in view after replacing its target.
+	forSend bool
 	// afterTargetTrigger, when set, is the trigger to adopt once the user picks a
 	// target for a message that had none. A new message created from the 队列中
 	// tab with no default pane carries after_completion here so the picker hands
@@ -54,15 +57,23 @@ type picker struct {
 
 func (m *Model) openTargetPicker(ctx context.Context, sel *model.Message) {
 	if m.snapshot == nil || len(m.snapshot.Panes) == 0 {
-		m.setNotice("herdr 状态不可用；按 r 刷新")
+		m.setNotice("后端状态不可用；按 r 刷新")
 		if m.snapErr != nil {
-			m.setNotice("herdr 不可用：" + m.snapErr.Error())
+			m.setNotice("后端不可用：" + m.snapErr.Error())
 		}
+		return
+	}
+	if !slices.ContainsFunc(m.snapshot.Panes, func(p herdr.Pane) bool { return !m.isOwnPopup(p) }) {
+		m.setNotice("没有其他活跃面板可作为发送目标")
 		return
 	}
 	m.mode = modeTargetPicker
 	m.picker = picker{target: sel.ID}
 	m.buildTreePicker()
+}
+
+func (m *Model) isOwnPopup(p herdr.Pane) bool {
+	return m.popupPane != "" && p.QualifiedID() == m.popupPane
 }
 
 type treeItem struct {
@@ -174,17 +185,14 @@ func (m *Model) flattenTree() []treeItem {
 		panes := make([]herdr.Pane, 0, 8)
 		ids := make([]string, 0, 8)
 		for _, p := range m.snapshot.Panes {
-			if p.Session == s.Name {
+			if p.Session == s.Name && (m.mode != modeTargetPicker || !m.isOwnPopup(p)) {
 				panes = append(panes, p)
 				ids = append(ids, p.QualifiedID())
 			}
 		}
 		skey := sessionGroupID(s.Name)
 		sessionOpen := open(skey)
-		label := s.Name
-		if label == "" {
-			label = "herdr"
-		}
+		label := s.Display()
 		items = append(items, treeItem{
 			key:      skey,
 			label:    label,
@@ -270,13 +278,20 @@ func (m *Model) flattenTree() []treeItem {
 }
 
 // sessionHint says what a session row means when it cannot be used, since a
-// stopped session is listed but receives nothing.
+// stopped session is listed but receives nothing. A machine row says it is remote
+// even when it reads fine, so a host name in the tree is never mistaken for a
+// local session that this machine could start. A machine still being read says so
+// rather than 读取失败, because a slow host is not a broken one.
 func sessionHint(s herdr.Session, panes int) string {
 	switch {
+	case s.Pending:
+		return "读取中…"
 	case s.Err != "":
 		return "读取失败"
 	case !s.Running:
 		return "未运行"
+	case s.Remote():
+		return pluralPanes(panes) + " · 远程"
 	default:
 		return pluralPanes(panes)
 	}
@@ -297,6 +312,9 @@ func (m *Model) openAncestors(t model.Target) {
 		if t.Workspace != "" {
 			m.picker.expanded[workspaceGroupID(session, t.Workspace)] = true
 		}
+		if t.Tab != "" {
+			m.picker.expanded[herdr.Qualify(session, t.Tab)] = true
+		}
 		return
 	}
 	m.picker.expanded[workspaceGroupID(pane.Session, pane.WorkspaceID)] = true
@@ -313,6 +331,8 @@ func (m *Model) buildTreePicker() {
 	sel := m.byID(m.picker.target)
 	if sel != nil && !sel.Target.Empty() {
 		m.openAncestors(sel.Target)
+	} else if pane, ok := m.snapshot.Pane(m.popupPane); ok {
+		m.openAncestors(pane.Target())
 	}
 	m.picker.treeItems = m.flattenTree()
 	m.picker.title = "目标面板"
@@ -369,7 +389,9 @@ func (m *Model) loadTreePreview() tea.Cmd {
 	if item.isParent || item.pane.ID == "" {
 		return nil
 	}
-	paneID := item.pane.ID
+	// Qualified: a bare `w1:p1` routes to the primary session, so previewing
+	// another session's — or a remote host's — pane would read the wrong terminal.
+	paneID := item.pane.QualifiedID()
 	if m.picker.panePreviewPane == paneID {
 		return nil
 	}
@@ -443,14 +465,44 @@ func (m *Model) onTargetPickerKey(key string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if item.unusable {
-			// A stopped session has no socket to write to; accepting the row would
-			// queue a message that can only fail at send time.
-			m.setNotice("该会话未运行，不能作为发送目标")
+			// A stopped session has no socket to write to; a machine whose read
+			// failed has no verified pane to write into. Either way accepting the
+			// row would only queue a message that fails at send time.
+			m.setNotice(unusableTargetNotice(m.snapshot, item.session))
 			return m, nil
 		}
 		return m.applyTarget(item.target)
 	}
 	return m, nil
+}
+
+// unusableTargetNotice explains why a row under an unusable session cannot be
+// picked. It reads the roster entry instead of guessing from the row: the same
+// greyed-out pane means "start that session" on a local one and "this host is not
+// answering" on a machine, and naming the wrong one sends the user off to fix the
+// wrong thing.
+func unusableTargetNotice(snap *herdr.Snapshot, session string) string {
+	subject, reason := "该会话", "当前不可用"
+	if snap != nil {
+		for _, s := range snap.Sessions {
+			if s.Name != session {
+				continue
+			}
+			if s.Remote() {
+				subject = "远程机器 " + s.Display()
+			}
+			switch {
+			case s.Pending:
+				reason = "还在读取，稍后再试"
+			case s.Err != "":
+				reason = "本轮读不到"
+			default:
+				reason = "未运行"
+			}
+			break
+		}
+	}
+	return subject + reason + "，不能作为发送目标"
 }
 
 type panePreviewMsg struct {
@@ -461,10 +513,12 @@ type panePreviewMsg struct {
 func (m *Model) applyTarget(t model.Target) (tea.Model, tea.Cmd) {
 	id := m.picker.target
 	kind := m.picker.afterTargetTrigger
+	forSend := m.picker.forSend
 	m.picker = picker{}
 	m.mode = modeBrowse
 	ctx := context.Background()
-	if _, err := m.provider.SetTarget(ctx, id, t); err != nil {
+	updated, err := m.provider.SetTarget(ctx, id, t)
+	if err != nil {
 		m.setNotice("目标更改失败：" + err.Error())
 		return m, m.loadMsg()
 	}
@@ -472,11 +526,23 @@ func (m *Model) applyTarget(t model.Target) (tea.Model, tea.Cmd) {
 	// completion trigger refuses to arm a message whose pane is still blank, and
 	// the reload that would refresh the cache has not run yet.
 	if sel := m.byID(id); sel != nil {
-		sel.Target = t
+		*sel = *updated
 	}
 	m.setNotice("目标已设为 " + m.targetLabel(t))
 	if kind != "" {
 		return m.setTriggerFor(id, kind, nil)
+	}
+	if forSend {
+		if m.filter.Status != filterAll && m.filter.Status != tabOf(updated) {
+			m.filter.Status = tabOf(updated)
+			m.persistTab()
+		}
+		m.selectedID = id
+		if !slices.ContainsFunc(m.visible(), func(msg *model.Message) bool { return msg.ID == id }) {
+			m.clearScope()
+		}
+		m.restoreCursor()
+		m.setNotice("目标已设为 " + m.targetLabel(updated.Target) + "，按 s 发送")
 	}
 	return m, tea.Batch(m.loadMsg(), m.snapshotCmd())
 }
@@ -485,7 +551,7 @@ func (m *Model) applyTarget(t model.Target) (tea.Model, tea.Cmd) {
 // multi-select filtering.
 func (m *Model) openWorkspaceFilter() {
 	if m.snapshot == nil || len(m.snapshot.Panes) == 0 {
-		m.setNotice("herdr 状态不可用；按 r 刷新")
+		m.setNotice("后端状态不可用；按 r 刷新")
 		return
 	}
 	m.mode = modeWorkspaceFilter
@@ -597,21 +663,53 @@ func (m *Model) onWorkspaceFilterKey(key string) (tea.Model, tea.Cmd) {
 // one thing you are looking at. The id is qualified because a bare w1:p1 names a
 // different terminal in every session; the qualified form is also what `target`
 // accepts back.
+//
+// A remote row copies the machine *label* rather than the roster name the tree keys
+// on: `ssh:<profile-id>/w1:p3` resolves, but nobody would type it, and `target`
+// accepts the label just as well.
 func (m *Model) copyRowID() (id, kind string) {
 	if m.picker.cursor >= len(m.picker.treeItems) {
 		return "", ""
 	}
 	item := m.picker.treeItems[m.picker.cursor]
+	session := m.remoteAddress(item.session)
 	switch item.depth {
 	case 0:
 		// A session's id is its name; the ambient single session has none, and
 		// there is nothing meaningful to copy for it.
-		return item.session, "会话"
+		return session, "会话"
 	case 1:
-		return item.key, "工作区"
+		return herdr.Qualify(session, bareLevel(item.key)), "工作区"
 	case 2:
-		return item.key, "标签"
+		return herdr.Qualify(session, bareLevel(item.key)), "标签"
 	default:
-		return item.key, "面板"
+		return herdr.Qualify(session, bareLevel(item.key)), "面板"
 	}
+}
+
+// remoteAddress is the name a session's row copies out: the machine label for a
+// remote, the session name unchanged otherwise. A label holding a slash cannot
+// address anything — a qualified id splits at its first one — so such a machine
+// copies its roster name instead, which reads badly but always routes.
+func (m *Model) remoteAddress(session string) string {
+	if m.snapshot == nil {
+		return session
+	}
+	for _, s := range m.snapshot.Sessions {
+		if s.Name != session {
+			continue
+		}
+		if name := s.AddressableName(); name != "" {
+			return name
+		}
+		return s.Name
+	}
+	return session
+}
+
+// bareLevel strips the session prefix a group row's key carries, so the copied id
+// re-qualifies with whatever name the session is addressed by.
+func bareLevel(key string) string {
+	_, bare := herdr.SplitQualified(key)
+	return bare
 }

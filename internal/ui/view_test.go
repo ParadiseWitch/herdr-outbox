@@ -155,7 +155,17 @@ func TestPanelsAreDividedOnEveryRow(t *testing.T) {
 		t.Fatalf("frame too short to judge: %d lines", len(lines))
 	}
 	divCol := m.leftWidth()
-	bodyStart, bodyEnd := 2, len(lines)-2
+	bodyStart := -1
+	for i, line := range lines {
+		if ansi.Strip(line) == strings.Repeat("─", m.width) {
+			bodyStart = i + 1
+			break
+		}
+	}
+	if bodyStart < 0 {
+		t.Fatal("missing header separator")
+	}
+	bodyEnd := bodyStart + m.contentHeight()
 	found := 0
 	for _, l := range lines[bodyStart:bodyEnd] {
 		plain := ansi.Strip(l)
@@ -166,12 +176,12 @@ func TestPanelsAreDividedOnEveryRow(t *testing.T) {
 			found++
 		}
 	}
-	if found < bodyEnd-bodyStart-2 {
+	if found != bodyEnd-bodyStart {
 		t.Fatalf("divider column present on %d of %d body rows", found, bodyEnd-bodyStart)
 	}
 }
 
-func TestStatusLineShowsLivePane(t *testing.T) {
+func TestPreviewShowsLivePaneAndAgent(t *testing.T) {
 	m, st, fake := newTestModel(t, 116, 30)
 	if _, err := st.Create(&model.Message{
 		Content: "ping",
@@ -190,10 +200,9 @@ func TestStatusLineShowsLivePane(t *testing.T) {
 	}
 	m.snapshot = snap
 
-	status := ansi.Strip(m.statusView(m.width))
-	// The status line shows one narrow path (no session) plus the agent, not the
-	// old separate 工作区/面板 fields.
-	for _, want := range []string{"位置:", "研究 / 标签 t1 / qodercli-1", "代理:"} {
+	status := ansi.Strip(m.View())
+	// Live destination and agent now belong to the preview; the footer holds actions.
+	for _, want := range []string{"研究 / 标签 t1 / qodercli-1", "qodercli · 空闲", "n 新建"} {
 		if !strings.Contains(status, want) {
 			t.Fatalf("status line %q lacks %q", status, want)
 		}

@@ -47,6 +47,57 @@ func newFixture(t *testing.T) *fixture {
 	return f
 }
 
+func TestReplyDoesNotSendAfterPaneChangesConversation(t *testing.T) {
+	f := newFixture(t)
+	pane := &f.fake.Panes[0]
+	pane.TerminalID = "terminal"
+	pane.AgentSession = &herdr.AgentSession{Kind: "id", Value: "thread-a"}
+	m := f.newMsg("reply", pane.Target(), model.TriggerManual)
+	m.ReplyTo = pane.AgentIdentity()
+	if err := f.st.Save(m); err != nil {
+		t.Fatal(err)
+	}
+	pane.AgentSession = &herdr.AgentSession{Kind: "id", Value: "thread-b"}
+	events, err := f.engine.SendNow(context.Background(), m.ID)
+	if err != nil || len(events) != 1 || events[0].Kind != EventDeferred || len(f.fake.Sends()) != 0 {
+		t.Fatalf("attempted reply to another conversation: %v, %v", events, err)
+	}
+	if got := f.reload(m.ID); got.Status != model.StatusDraft || got.ReplyTo != m.ReplyTo {
+		t.Fatalf("reply draft lost: %+v", got)
+	}
+}
+
+func TestReportedIdleHeartbeatsDoNotAdvanceCompletionQueue(t *testing.T) {
+	f := newFixture(t)
+	pane := &f.fake.Panes[0]
+	pane.CompletionRequiresWorking = true
+	f.fake.SetStatus(pane.ID, herdr.StatusIdle)
+	for _, text := range []string{"first", "second"} {
+		f.arm(f.newMsg(text, pane.Target(), model.TriggerAfterCompletion))
+	}
+	for range 3 {
+		pane.StateChangeSeq++ // Rex timestamps advance even for repeated idle reports.
+		f.tick(settle)
+	}
+	if got := len(f.fake.Sends()); got != 0 {
+		t.Fatalf("idle heartbeat delivered %d messages", got)
+	}
+	f.driveCompletion(pane.ID)
+	if got := len(f.fake.Sends()); got != 1 {
+		t.Fatalf("first completion delivered %d messages", got)
+	}
+	pane.StateChangeSeq++
+	f.tick(2 * settle)
+	f.tick(2 * settle)
+	if got := len(f.fake.Sends()); got != 1 {
+		t.Fatalf("idle heartbeat reused a completion: %d messages", got)
+	}
+	f.driveCompletion(pane.ID)
+	if got := len(f.fake.Sends()); got != 2 {
+		t.Fatalf("second completion delivered %d messages in total", got)
+	}
+}
+
 // tick advances the clock and runs one scheduler step.
 func (f *fixture) tick(d time.Duration) []Event {
 	f.t.Helper()

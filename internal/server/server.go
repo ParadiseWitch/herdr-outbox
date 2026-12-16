@@ -139,6 +139,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/messages/{id}", s.handleDeleteMessage)
 	mux.HandleFunc("GET /api/messages/{id}/content", s.handleGetContent)
 	mux.HandleFunc("PUT /api/messages/{id}/content", s.handleUpdateContent)
+	mux.HandleFunc("POST /api/messages/{id}/attachment", s.handleSaveAttachment)
 	mux.HandleFunc("POST /api/messages/{id}/send", s.handleSendNow)
 	mux.HandleFunc("PUT /api/messages/{id}/trigger", s.handleSetTrigger)
 	mux.HandleFunc("PUT /api/messages/{id}/target", s.handleSetTarget)
@@ -148,6 +149,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /api/events", s.handleEvents)
 	mux.HandleFunc("GET /api/panes/{id}/read", s.handleReadPane)
+	mux.HandleFunc("POST /api/panes/{id}/focus", s.handleFocusPane)
 	mux.HandleFunc("POST /api/server/stop", s.handleServerStop)
 }
 

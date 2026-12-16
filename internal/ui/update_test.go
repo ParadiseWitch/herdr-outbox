@@ -66,7 +66,7 @@ func TestSendRefreshesTheList(t *testing.T) {
 	}
 }
 
-func TestSendWithoutTargetIsRefused(t *testing.T) {
+func TestSendWithoutTargetOpensPickerWithoutSending(t *testing.T) {
 	m, st, fake := newTestModel(t, 100, 30)
 	if _, err := st.Create(&model.Message{
 		Content: "orphan", Trigger: model.Trigger{Kind: model.TriggerManual}, Status: model.StatusDraft,
@@ -79,6 +79,9 @@ func TestSendWithoutTargetIsRefused(t *testing.T) {
 
 	if len(fake.Sends()) != 0 {
 		t.Fatal("an untargeted message was sent")
+	}
+	if m.mode != modeTargetPicker {
+		t.Fatalf("untargeted message did not open the picker, mode = %v", m.mode)
 	}
 	if !strings.Contains(m.notice, "按 p") {
 		t.Fatalf("notice = %q", m.notice)

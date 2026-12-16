@@ -15,180 +15,25 @@ import (
 	"herdr-outbox/internal/model"
 )
 
-var (
-	colAccent  = lipgloss.Color("39")
-	colDim     = lipgloss.Color("243")
-	colOk      = lipgloss.Color("42")
-	colWarn    = lipgloss.Color("214")
-	colErr     = lipgloss.Color("203")
-	colWorking = lipgloss.Color("220")
-	colBlock   = lipgloss.Color("213")
+func (m *Model) View() string { return m.workbenchView() }
 
-	stTitle    = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
-	stHeading  = lipgloss.NewStyle().Bold(true).Foreground(colAccent)
-	stDim      = lipgloss.NewStyle().Foreground(colDim)
-	stSelected = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).
-			Background(lipgloss.Color("238"))
-	stPanel = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colDim)
-	stAlert = lipgloss.NewStyle().Foreground(colErr)
-	stOk    = lipgloss.NewStyle().Foreground(colOk)
-	stWarn  = lipgloss.NewStyle().Foreground(colWarn)
-)
-
-func (m *Model) View() string {
-	if !m.ready {
-		return "正在启动 herdr-outbox…"
-	}
-	if m.width < 40 || m.height < 8 {
-		return fit("窗口太小；请放大终端", m.width)
-	}
-
-	bodyHeight := m.height - 4
-	if bodyHeight < 3 {
-		bodyHeight = 3
-	}
-	leftW := m.leftWidth()
-	rightW := m.width - leftW - 3
-	if rightW < 12 {
-		rightW = 12
-	}
-
-	header := m.headerView(m.width)
-	notice := m.noticeView(m.width)
-	status := m.statusView(m.width)
-
-	body := m.overlayView(m.width, bodyHeight)
-	if body == "" {
-		// The divider has to be a full-height column: a single-line "│" block gets
-		// padded with blanks and the two panels appear unjoined below the header.
-		divider := stDim.Render(strings.TrimRight(strings.Repeat("│\n", bodyHeight), "\n"))
-		body = lipgloss.JoinHorizontal(lipgloss.Top, m.listView(leftW, bodyHeight), divider, m.detailPanel(rightW, bodyHeight))
-	}
-	return lipgloss.JoinVertical(lipgloss.Left, header, body, notice, status)
-}
-
-func (m *Model) leftWidth() int {
-	w := m.width * 32 / 100
-	if w < 26 {
-		w = 26
-	}
-	if w > 52 {
-		w = 52
-	}
-	if w > m.width-16 {
-		w = m.width - 16
-	}
-	return w
-}
+func (m *Model) leftWidth() int { return min(52, max(38, m.width*42/100)) }
 
 func (m *Model) detailHeight() int {
-	h := m.height - 6
-	if h < 5 {
-		return 5
+	h := m.contentHeight()
+	if top := stackedListHeight(h); m.width < 100 && top > 0 {
+		h = h - top - 1
 	}
-	return h
+	return max(1, h-5)
 }
 
-func (m *Model) headerView(width int) string {
-	if m.mode == modeSearch {
-		parts := []string{stTitle.Render("搜索"), stDim.Render("│"), stTitle.Render("/ " + m.searchInput + "▏")}
-		if m.filter.Query != "" {
-			vis := len(m.visible())
-			parts = append(parts, stDim.Render(fmt.Sprintf("(%d 条匹配)", vis)))
-		}
-		parts = append(parts, stDim.Render("│"), stDim.Render("enter 确认 · esc 清除"))
-		return fit(joinParts(parts), width)
-	}
-	// Counts split by tab, so the header and the tab bar speak the same words:
-	// "队列中" here is exactly the 队列中 tab, not a third name for the same set.
-	counts := map[filterMode]int{}
-	for _, msg := range m.msgs {
-		counts[tabOf(msg)]++
-	}
-	parts := []string{stTitle.Render("herdr-outbox"),
-		stDim.Render(fmt.Sprintf("%d 草稿", counts[filterDraft])),
-		stDim.Render(fmt.Sprintf("%d 队列中", counts[filterQueued])),
-		stDim.Render(fmt.Sprintf("%d 定时中", counts[filterScheduled])),
-		stDim.Render(fmt.Sprintf("%d 已发送", counts[filterSent]))}
-	parts = append(parts, stDim.Render("│"), stDim.Render("筛选："))
-	// The scope is always stated, even when it is "every session": the reader
-	// needs to know whether the list they are looking at is a subset. It is
-	// highlighted only when it actually is one, which is narrower than the flags
-	// suggest — following the focused pane limits nothing while herdr has none.
-	label := m.filterLabel()
-	if m.filter.Active() || m.scopePanes() != nil {
-		parts = append(parts, stTitle.Render(label))
-	} else {
-		parts = append(parts, stDim.Render(label))
-	}
-	if m.stepActive {
-		parts = append(parts, stWarn.Render("轮询中…"))
-	}
-	if m.snapErr != nil {
-		parts = append(parts, stAlert.Render("herdr 不可达"))
-	}
-	return fit(joinParts(parts), width)
-}
+func (m *Model) headerView(width int) string { return m.workbenchHeader(width) }
 
 func joinParts(parts []string) string { return strings.Join(parts, " ") }
 
-func (m *Model) noticeView(width int) string {
-	if m.notice == "" {
-		return stDim.Render(strings.Repeat(" ", min(width, 1)))
-	}
-	age := time.Since(m.noticeAt)
-	style := stDim
-	if age < 6*time.Second {
-		style = lipgloss.NewStyle().Foreground(lipgloss.Color("230"))
-	}
-	return fit(style.Render(truncate(m.notice, width-2)), width)
-}
+func (m *Model) noticeView(width int) string { return m.workbenchNotice(width) }
 
-func (m *Model) listView(width, height int) string {
-	// Status tabs: the label comes from the mode itself, so the row and the
-	// header can never disagree about what a tab is called.
-	modes := []filterMode{filterAll, filterDraft, filterQueued, filterScheduled, filterSent}
-	tabLine := []string{}
-	for i, mode := range modes {
-		label := mode.Label()
-		if m.filter.Status == mode {
-			tabLine = append(tabLine, stSelected.Render(" "+label+" "))
-		} else {
-			tabLine = append(tabLine, stDim.Render(" "+label+" "))
-		}
-		if i < len(modes)-1 {
-			tabLine = append(tabLine, stDim.Render(" "))
-		}
-	}
-
-	head := stDim.Render(" 发件箱")
-	lines := []string{head, strings.Join(tabLine, ""), stDim.Render(strings.Repeat("─", max(width, 1)))}
-	list := m.visible()
-	if len(list) == 0 {
-		empty := "  还没有消息"
-		hint := "  n  新建消息"
-		panes := m.scopePanes()
-		switch {
-		case m.snapErr != nil:
-			hint = "  r  重试 herdr"
-		case panes != nil:
-			// An empty list under a scope is not an empty inbox; saying so is the
-			// difference between "no messages" and "no messages here". The header
-			// already names the scope, so this row only carries the way out.
-			empty = "  当前作用域内没有消息"
-			hint = "  c  显示全部"
-		}
-		lines = append(lines, "", stDim.Render(empty), stDim.Render(hint))
-		return padBlock(lines, width, height)
-	}
-	window := listWindow(m.cursor, len(list), height-len(lines))
-	for i := window.start; i < window.end; i++ {
-		msg := list[i]
-		rows := m.listRows(msg, width, i == m.cursor)
-		lines = append(lines, rows...)
-	}
-	return padBlock(lines, width, height)
-}
+func (m *Model) listView(width, height int) string { return m.workbenchList(width, height) }
 
 type window struct{ start, end int }
 
@@ -218,10 +63,10 @@ func (m *Model) listRows(msg *model.Message, width int, selected bool) []string 
 	if r := m.queueRank(msg); r > 0 {
 		badge = circled(r)
 	}
-	glyph := msg.Status.Glyph()
+	glyph := statusMark(msg.Status)
 	fav := " "
 	if msg.Favorite {
-		fav = model.FavoriteGlyph
+		fav = "★"
 	}
 	title := msg.Title
 	if title == "" {
@@ -230,7 +75,12 @@ func (m *Model) listRows(msg *model.Message, width int, selected bool) []string 
 	if title == "" {
 		title = "(新消息)"
 	}
-	title = truncateWidth(title, width-7)
+	// A rank past 50 is wider than one cell, and the gutter is where that shows:
+	// both the title's budget and the meta line's indent follow the badge, or the
+	// two rows of one entry start at different columns and the panel divider lands
+	// a column off.
+	badgeW := ansi.StringWidth(badge)
+	title = truncateWidth(title, width-6-badgeW)
 	row := badge + glyph + fav + " " + title
 	if selected {
 		row = stSelected.Render(pad(row, width-1))
@@ -239,7 +89,8 @@ func (m *Model) listRows(msg *model.Message, width int, selected bool) []string 
 	}
 	// Both rows of an entry must come out exactly as wide as each other, or the
 	// divider between the panels lands a column off on one of them.
-	meta := pad("   "+truncateWidth(m.metaFor(msg), width-4), width-1)
+	meta := pad(strings.Repeat(" ", badgeW+2)+
+		truncateWidth(m.metaFor(msg), width-3-badgeW), width-1)
 	return []string{row, stDim.Render(meta)}
 }
 
@@ -280,13 +131,17 @@ func beforeInQueue(a, b *model.Message) bool {
 	}
 }
 
-// circled renders 1..20 as ①..⑳; larger ranks fall back to "#N". Each is one
-// rune in the gutter, so title and meta lines stay aligned.
+// circled renders a queue rank as a badge: ①..⑳ while a single round rune exists
+// for the number, and a pointed ‹21› beyond that. The round set stops at 20 by
+// Unicode's own design — ㉑..㊿ do exist, but they are East-Asian *Wide*: two cells
+// where ① is one. Using them would shift every title after rank 20 by a column,
+// which is the fault being fixed here. The pointed form instead admits the number
+// no longer fits one cell, and listRows widens the gutter to match it.
 func circled(n int) string {
 	if n >= 1 && n <= 20 {
 		return string(rune(0x2460 + n - 1))
 	}
-	return "#" + strconv.Itoa(n)
+	return "‹" + strconv.Itoa(n) + "›"
 }
 
 // panePath is the one formatter behind every place a target is shown, so the
@@ -361,7 +216,7 @@ func (m *Model) metaFor(msg *model.Message) string {
 func styleByStatus(s model.Status) lipgloss.Style {
 	switch s {
 	case model.StatusSent:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("243"))
+		return stDim
 	case model.StatusFailed:
 		return stAlert
 	case model.StatusSending:
@@ -369,60 +224,13 @@ func styleByStatus(s model.Status) lipgloss.Style {
 	case model.StatusWaiting, model.StatusScheduled:
 		return lipgloss.NewStyle().Foreground(colAccent)
 	case model.StatusPending, model.StatusDraft:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
+		return lipgloss.NewStyle().Foreground(colText)
 	default:
 		return stDim
 	}
 }
 
-func (m *Model) detailPanel(width, height int) string {
-	lines := []string{stDim.Render(" 消息"), "", stDim.Render(strings.Repeat("─", max(width, 1)))}
-	sel := m.selected()
-	if sel == nil {
-		lines = append(lines, "", stDim.Render("  选择一条消息，或按 n 新建"))
-		return padBlock(lines, width, height)
-	}
-	// The destination is what a message is decided by, so it leads the panel and
-	// the body scrolls beneath it.
-	lines = append(lines, "  "+stTitle.Render(truncateWidth(m.targetLine(sel), max(width-2, 1))))
-	lines = append(lines, stDim.Render("  "+sel.ID))
-	if preview := bodyPreview(sel.Content, width-4); preview != "" {
-		lines = append(lines, stDim.Render("  "+preview))
-	} else {
-		lines = append(lines, stDim.Render("  (新消息)"))
-	}
-	lines = append(lines, "")
-
-	content := sel.BodyLines()
-	// Two lines are reserved for the metadata block below the body.
-	avail := height - len(lines) - 4
-	if avail < 1 {
-		avail = 1
-	}
-	top := m.detailTop
-	if top > len(content) {
-		top = max(0, len(content)-avail)
-		m.detailTop = top
-	}
-	shown := content[min(top, len(content)):]
-	if len(shown) > avail {
-		shown = shown[:avail]
-	}
-	for _, line := range shown {
-		lines = append(lines, renderMarkdownLine(line, width))
-	}
-	if top > 0 {
-		lines[len(lines)-1] = stDim.Render(fmt.Sprintf("  … 上方还有 %d 行 (ctrl-u)", top))
-	}
-	if top+len(shown) < len(content) {
-		lines = append(lines, stDim.Render("  … 下方还有更多 (ctrl-d)"))
-	}
-	lines = append(lines, "")
-	for _, meta := range m.metaBlock(sel, width) {
-		lines = append(lines, meta)
-	}
-	return padBlock(lines, width, height)
-}
+func (m *Model) detailPanel(width, height int) string { return m.workbenchPreview(width, height) }
 
 // targetLine is the detail panel's headline: the full session / workspace / tab /
 // pane path. It carries the session, so an identically named pane in another
@@ -495,44 +303,8 @@ func renderMarkdownLine(line string, width int) string {
 	}
 }
 
-func (m *Model) statusView(width int) string {
-	parts := []string{}
+func (m *Model) statusView(width int) string { return m.workbenchFooter(width) }
 
-	sel := m.selected()
-	if sel != nil {
-		if !sel.Target.Empty() {
-			// One narrow path, not separate 工作区/面板 fields: the status line has
-			// room for a location, not for a labelled breakdown of it.
-			parts = append(parts, stDim.Render("位置:"), stTitle.Render(m.panePath(sel.Target, false)))
-		}
-		if pane, ok := m.paneFor(sel); ok {
-			if pane.Agent != "" {
-				parts = append(parts, stDim.Render("代理:"), stTitle.Render(pane.Agent), statusStyle(pane.AgentStatus).Render(pane.AgentStatus))
-			}
-		} else if sel.Target.Pane != "" {
-			parts = append(parts, stAlert.Render("目标面板已消失"))
-		}
-	}
-
-	parts = append(parts, stDim.Render("·"), stDim.Render("? 帮助"))
-	return fit(joinParts(parts), width)
-}
-
-func statusStyle(status string) lipgloss.Style {
-	switch status {
-	case herdr.StatusWorking:
-		return lipgloss.NewStyle().Foreground(colWorking).Bold(true)
-	case herdr.StatusBlocked:
-		return lipgloss.NewStyle().Foreground(colBlock).Bold(true)
-	case herdr.StatusIdle, herdr.StatusDone:
-		return lipgloss.NewStyle().Foreground(colOk)
-	default:
-		return stDim
-	}
-}
-
-// overlayView replaces the two panels rather than stacking on top of them, so the
-// frame never grows past the terminal height and scrolls the status bar away.
 func (m *Model) overlayView(width, bodyHeight int) string {
 	switch m.mode {
 	case modeEdit:
@@ -717,7 +489,7 @@ func (m *Model) helpView(width int) string {
 		{"浏览", [][2]string{
 			{"j k / g G", "上下移动 · 跳到首尾"},
 			{"tab / ←→", "切换标签页"},
-			{"1-5", "全部 · 草稿 · 队列中 · 定时中 · 已发送"},
+			{"1–5", "全部 · 草稿 · 队列中 · 定时中 · 已发送"},
 			{"/", "搜索标题、内容、目标"},
 			{"ctrl+d/u", "滚动详情"},
 			{"L", "调度日志"},
@@ -732,13 +504,13 @@ func (m *Model) helpView(width int) string {
 			{"f / y / d", "收藏 · 克隆 · 删除"},
 		}},
 		{"目标与筛选", [][2]string{
-			{"p", "选目标面板（会话›工作区›标签›面板）"},
+			{"p", "选目标面板（会话/机器›工作区›标签›面板）"},
 			{"x", "按面板筛选（可整组勾选，y 复制本行 id）"},
 			{"c", "清除筛选，看所有会话"},
 		}},
 		{"发送", [][2]string{
 			{"s", "立即发送到目标面板"},
-			{"r / R", "刷新 herdr · 跑一次调度"},
+			{"r / R", "刷新后端 · 跑一次调度"},
 		}},
 		{"其他", [][2]string{
 			{"q / ?", "退出 · 本帮助"},
@@ -751,8 +523,11 @@ func (m *Model) helpView(width int) string {
 			out = append(out, "  "+stDim.Render(pad(r[0], 12))+r[1])
 		}
 	}
-	editor := "内置编辑器：ctrl+s 保存 · 再按 esc 放弃"
-	if m.editorMode != config.EditorBuiltin {
+	editor := "内置编辑器：ctrl+s 保存 · 再按 esc 放弃 · ctrl+v 粘贴文本/文件/图片 · shift+方向 或 ctrl+空格 选择 · alt+a 全选 · ctrl+c 复制"
+	switch m.editorMode {
+	case config.EditorVim:
+		editor = "Vim 编辑器：i 输入 · esc Normal · :w 保存 · :wq 保存退出 · :q! 放弃 · ctrl+v 粘贴文本/文件/图片"
+	case config.EditorExternal:
 		editor = "外部编辑器：$EDITOR / $VISUAL"
 	}
 	out = append(out, "", stDim.Render(editor+"；改法见 herdr-outbox config editor"))
@@ -847,19 +622,29 @@ func (m *Model) pickerOverlay(width, bodyHeight int) string {
 // editOverlay is the in-TUI editor: a title row, the text area, and a hint row.
 // It replaces the two panels so the buffer gets the whole body area.
 func (m *Model) editOverlay(bodyHeight int) string {
-	title := stTitle.Render("编辑 ") + stDim.Render(truncate(m.editID, 20))
+	if m.vim != nil {
+		return m.vimOverlay(bodyHeight)
+	}
+	title := stTitle.Render(" 编辑消息")
 	if m.textarea.Value() != m.editOriginal {
 		title += stWarn.Render(" ●")
 	}
-	hint := stDim.Render("ctrl+s 保存 · esc 放弃")
-	if m.editConfirmDiscard {
-		hint = stAlert.Render("有未保存的修改；再按一次 esc 放弃")
+
+	// The scroll offset is tracked on every render, not only while selecting, so
+	// the row the cursor is on does not jump when a selection begins.
+	grid, cursor := m.editGeometry()
+	height := m.textarea.Height()
+	m.editScroll = editWindow(m.editScroll, height, cursor, len(grid))
+
+	body := m.textarea.View()
+	if m.editSel != nil {
+		body = renderEditBody(grid, *m.editSel, cursor, m.editScroll, height,
+			m.textarea.Width(), m.textarea.Prompt)
 	}
-	out := []string{title, m.textarea.View()}
-	if spare := bodyHeight - 2 - lipgloss.Height(m.textarea.View()); spare > 0 {
+	out := []string{title, body}
+	if spare := bodyHeight - 1 - lipgloss.Height(body); spare > 0 {
 		out = append(out, strings.Repeat("\n", spare))
 	}
-	out = append(out, hint)
 	return strings.Join(out, "\n")
 }
 

@@ -2,12 +2,13 @@ package ui
 
 import (
 	"context"
+	"strings"
 	"testing"
+
+	"github.com/charmbracelet/x/ansi"
 
 	"herdr-outbox/internal/herdr"
 	"herdr-outbox/internal/model"
-	"herdr-outbox/internal/scheduler"
-	"herdr-outbox/internal/store"
 )
 
 // twoSessions is a merged snapshot of two herdr servers that use the *same* ids:
@@ -116,6 +117,67 @@ func TestScopeIsNotEmptyInAPopup(t *testing.T) {
 
 	if got := len(m.visible()); got != 1 {
 		t.Fatalf("popup scope shows %d messages, want the focused pane's 1", got)
+	}
+}
+
+func TestReopenedRexPopupShowsDraftsFromAnEarlierPopup(t *testing.T) {
+	const host = "rex:host"
+	m := New(Options{Backend: "rex", Launch: PaneContext{Pinned: true, PopupPane: host + "/block:second"}})
+	m.snapshot = herdr.BuildSession(host, nil, nil, []herdr.Pane{{ID: "block:second", Focused: true}}, nil)
+	m.snapshot.Primary = host
+	m.msgs = []*model.Message{{ID: "saved", Status: model.StatusDraft, Target: model.Target{Session: host, Pane: "block:first"}}}
+	m.filter.Status = filterDraft
+	if got := m.visible(); len(got) != 1 || got[0].ID != "saved" {
+		t.Fatalf("reopened popup shows %v, want the saved draft", got)
+	}
+	if got := m.defaultTarget(); !got.Empty() {
+		t.Fatalf("new draft targeted a popup: %+v", got)
+	}
+}
+
+func TestRexPopupScopesMessagesAndDraftsToTheOriginPane(t *testing.T) {
+	const host = "rex:host"
+	for _, source := range []string{"block:a", "block:b"} {
+		t.Run(source, func(t *testing.T) {
+			m := New(Options{Backend: "rex", Launch: PaneContext{Pane: host + "/" + source, PopupPane: host + "/block:popup", Pinned: true}})
+			m.msgs = []*model.Message{
+				{ID: "a", Status: model.StatusDraft, Target: model.Target{Session: host, Pane: "block:a"}},
+				{ID: "b", Status: model.StatusDraft, Target: model.Target{Session: host, Pane: "block:b"}},
+				{ID: "other-host", Status: model.StatusDraft, Target: model.Target{Session: "rex:other", Pane: source}},
+			}
+			if got := m.visible(); len(got) != 1 || got[0].Target.Pane != source || got[0].Target.Session != host {
+				t.Fatalf("messages before the first snapshot = %+v, want %s on %s", got, source, host)
+			}
+			m.snapshot = herdr.BuildSession(host, nil, nil, []herdr.Pane{
+				{ID: "block:popup", Focused: true},
+				{ID: "block:a", WorkspaceID: "session:work", TabID: "window:work", Label: "First"},
+				{ID: "block:b", WorkspaceID: "session:work", TabID: "window:work", Label: "Second"},
+			}, nil)
+			m.snapshot.Primary = host
+			if got := m.visible(); len(got) != 1 || got[0].Target.Pane != source || got[0].Target.Session != host {
+				t.Fatalf("messages after the snapshot = %+v, want %s on %s", got, source, host)
+			}
+			if tabs := ansi.Strip(m.outboxTabsView(100)); !strings.Contains(tabs, "草稿 1") {
+				t.Fatalf("draft count after the snapshot = %q", tabs)
+			}
+			if got := m.defaultTarget(); got.Session != host || got.Workspace != "session:work" || got.Pane != source {
+				t.Fatalf("default target = %+v", got)
+			}
+			if got := m.scopeLabel(); !strings.HasPrefix(got, "当前面板 ") {
+				t.Fatalf("popup scope = %q", got)
+			}
+			m.clearScope()
+			if got := len(m.visible()); got != 3 {
+				t.Fatalf("cleared scope shows %d drafts", got)
+			}
+			if got := m.defaultTarget(); got.Pane != source {
+				t.Fatalf("clearing scope changed default target to %+v", got)
+			}
+			m.snapshot.Panes = []herdr.Pane{{ID: "block:unrelated", Session: host, Focused: true}}
+			if got := m.defaultTarget(); !got.Empty() {
+				t.Fatalf("closed origin changed default target to %+v", got)
+			}
+		})
 	}
 }
 
@@ -304,29 +366,3 @@ func TestAmbientSessionPathUsesHerdrName(t *testing.T) {
 
 // The launch environment decides the default scope: inside herdr the list starts
 // narrowed to the current pane, outside it does not.
-func TestLaunchEnvironmentArmsFollowing(t *testing.T) {
-	newBare := func() *Model {
-		t.Helper()
-		dir := t.TempDir()
-		st, err := store.Open(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		led, err := scheduler.OpenLedger(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return New(Options{
-			Provider: &LocalProvider{Store: st, Engine: scheduler.NewEngine(st, herdr.NewFake(), led)},
-			NoTimer:  true,
-		})
-	}
-	t.Setenv("HERDR_ENV", "1")
-	if !newBare().scopeFollow {
-		t.Fatal("inside herdr the list did not start following the current pane")
-	}
-	t.Setenv("HERDR_ENV", "")
-	if newBare().scopeFollow {
-		t.Fatal("outside herdr the list started narrowed")
-	}
-}

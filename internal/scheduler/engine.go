@@ -196,6 +196,9 @@ func (e *Engine) targetSession(t model.Target, snap *herdr.Snapshot) (string, st
 	if session == "" {
 		session = snap.Primary
 	}
+	// A target may name a remote by its machine label; routing needs the roster
+	// name the pane rows carry.
+	session = snap.ResolveSessionName(session)
 	if session == "" {
 		return "", ""
 	}
@@ -228,7 +231,7 @@ func (e *Engine) sessionHold(m *model.Message, snap *herdr.Snapshot, now time.Ti
 		// park records the reason once and stays quiet, so a stopped session does
 		// not emit one event per tick.
 		evs, err := e.park(m, snap, now,
-			"herdr 会话 "+session+" 未运行；启动该会话后才能发送", EventDeferred)
+			"herdr 会话 "+snap.SessionLabel(session)+" 未运行；启动该会话后才能发送", EventDeferred)
 		return evs, err == nil
 	default:
 		return nil, false
@@ -374,6 +377,9 @@ func (e *Engine) advanceCompletion(ctx context.Context, m *model.Message, snap *
 	if !ok {
 		return e.park(m, snap, now, "目标面板已消失；按 p 重新选择", EventDeferred)
 	}
+	if m.ReplyTo != "" && m.ReplyTo != pane.AgentIdentity() {
+		return e.park(m, snap, now, replyConversationChanged, EventDeferred)
+	}
 	e.bindTarget(m, pane)
 
 	// Only the pane's head may fire. A frozen pane (a Failed after_completion on
@@ -381,6 +387,9 @@ func (e *Engine) advanceCompletion(ctx context.Context, m *model.Message, snap *
 	key := queueKey(m)
 	if q.frozen[key] {
 		return nil, nil
+	}
+	if pane.CompletionStatusError != "" {
+		return e.park(m, snap, now, "目标程序状态暂时读不到；消息保持等待", EventDeferred)
 	}
 	if q.head[key] != m.ID {
 		// Frozen successor: keep its baseline pinned to the current seq so that
@@ -404,7 +413,7 @@ func (e *Engine) advanceCompletion(ctx context.Context, m *model.Message, snap *
 	case herdr.StatusWorking:
 		var events []Event
 		changed := false
-		if !m.BaselineSet {
+		if !m.BaselineSet || (pane.CompletionRequiresWorking && m.BaselineSeq != pane.StateChangeSeq) {
 			// Armed while herdr was unreachable: bind now so the task in flight
 			// counts as the completion to wait for.
 			m.BaselineSeq = pane.StateChangeSeq
@@ -449,6 +458,9 @@ func (e *Engine) advanceCompletion(ctx context.Context, m *model.Message, snap *
 			}
 			return nil, e.saveState(m)
 		}
+		if pane.CompletionRequiresWorking && (!m.ObservedWorking || pane.StateChangeSeq <= m.BaselineSeq) {
+			return nil, nil
+		}
 		if pane.StateChangeSeq == m.BaselineSeq {
 			return nil, nil
 		}
@@ -468,6 +480,11 @@ func (e *Engine) advanceCompletion(ctx context.Context, m *model.Message, snap *
 		return ev, err
 
 	default:
+		if pane.CompletionRequiresWorking && m.ObservedWorking {
+			m.ObservedWorking = false
+			m.BaselineSet = false
+			m.LastError = ""
+		}
 		// herdr cannot classify this pane: a plain shell, or an agent that has since
 		// exited. No state transition will ever be reported for it, so waiting is
 		// not a delay but a dead end. Say so instead of holding the message quietly.
@@ -503,6 +520,9 @@ func (e *Engine) bindTarget(m *model.Message, pane herdr.Pane) {
 	// target that never names one would resolve into whichever session happens to
 	// be primary. Writing it back is how old single-session records converge.
 	m.Target.Session = pane.Session
+	// A remote's session name is a profile id; the label is what a listing can show
+	// once herdr is offline, so both are cached.
+	m.Target.SessionLabel = pane.SessionLabel
 	m.Target.Pane = pane.ID
 	if pane.WsLabel != "" {
 		m.Target.WorkspaceLabel = pane.WsLabel
@@ -539,8 +559,14 @@ func (e *Engine) armFrom(m *model.Message, snap *herdr.Snapshot) (*herdr.Pane, e
 	if !ok {
 		return nil, nil
 	}
+	if m.ReplyTo != "" && m.ReplyTo != pane.AgentIdentity() {
+		return nil, errors.New(replyConversationChanged)
+	}
 	e.bindTarget(m, pane)
 	if m.Trigger.Kind == model.TriggerAfterCompletion {
+		if pane.CompletionStatusError != "" {
+			return &pane, fmt.Errorf("无法读取 %s 的程序状态: %s", snap.PanePath(m.Target, true), pane.CompletionStatusError)
+		}
 		// Keyed by the pane's own session: a session whose seq read failed, or one
 		// that simply hosts no agents, is not a whole-herdr outage.
 		if seq := snap.SeqError(pane.Session); seq != "" {
@@ -602,11 +628,13 @@ func (e *Engine) SetTarget(ctx context.Context, id string, t model.Target) (*mod
 	if m.Status == model.StatusSending {
 		return nil, errors.New("send in progress")
 	}
-	// Moving to a different pane makes the old slot meaningless: drop it so the
-	// arm below takes a fresh slot on the new pane. Compared before m.Target is
-	// overwritten, otherwise both keys are already the new pane.
+	if m.ReplyTo != "" {
+		return nil, errors.New("回复绑定原会话，可用 y 克隆为普通消息后修改目标")
+	}
+	// The queue position and delivery error both belong to the previous target.
 	if queueKey(m) != queueKeyOfTarget(t) {
 		m.QueuePos = 0
+		m.LastError = ""
 	}
 	m.Target = t
 	if _, err := e.Arm(ctx, m); err != nil && !herdr.IsUnavailable(err) {
@@ -727,16 +755,22 @@ func (e *Engine) dispatchLocked(ctx context.Context, m *model.Message, snap *her
 	if session, hold := e.targetSession(m.Target, snap); hold != "" {
 		if hold == holdStopped {
 			return e.park(m, snap, now,
-				"herdr 会话 "+session+" 未运行；启动该会话后才能发送", EventDeferred)
+				"herdr 会话 "+snap.SessionLabel(session)+" 未运行；启动该会话后才能发送", EventDeferred)
 		}
 		return []Event{{Kind: EventDeferred, MessageID: m.ID, Title: m.Summary(),
-			Detail: "herdr 会话 " + session + " 暂时读不到；恢复后再按 s 发送", At: now}}, nil
+			Detail: "herdr 会话 " + snap.SessionLabel(session) + " 暂时读不到；恢复后再按 s 发送", At: now}}, nil
 	}
 	pane, ok := snap.Resolve(m.Target)
 	if !ok {
+		if m.ReplyTo != "" {
+			return e.park(m, snap, now, replyConversationChanged, EventDeferred)
+		}
 		m.Status = model.StatusFailed
-		m.LastError = "在 herdr 中未找到目标面板；按 p 选择一个活跃面板"
+		m.LastError = "在当前后端未找到目标面板；按 p 选择一个活跃面板"
 		return []Event{{Kind: EventFailed, MessageID: m.ID, Title: m.Summary(), Detail: m.LastError, At: now}}, e.saveState(m)
+	}
+	if m.ReplyTo != "" && m.ReplyTo != pane.AgentIdentity() {
+		return e.park(m, snap, now, replyConversationChanged, EventDeferred)
 	}
 	e.bindTarget(m, pane)
 
@@ -776,6 +810,8 @@ func (e *Engine) dispatchLocked(ctx context.Context, m *model.Message, snap *her
 	}
 	return []Event{{Kind: EventSent, MessageID: m.ID, Title: m.Summary(), Pane: snap.PanePath(m.Target, true), Detail: detail, At: sent}}, e.saveState(m)
 }
+
+const replyConversationChanged = "原回复会话已变化或离线，草稿保留；可用 y 克隆为普通消息"
 
 func (e *Engine) finishFailed(m *model.Message, version string, snap *herdr.Snapshot, pane herdr.Pane, reason string, sendErr error, now time.Time) ([]Event, error) {
 	_ = e.Ledger.Append(Record{TS: now, ID: m.ID, Version: version, Phase: PhaseFailed,

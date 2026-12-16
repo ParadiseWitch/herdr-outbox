@@ -1,8 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -204,6 +206,7 @@ func (s *Server) handleSetTarget(w http.ResponseWriter, r *http.Request) {
 	}
 	t := model.Target{
 		Session:        req.Target.Session,
+		SessionLabel:   req.Target.SessionLabel,
 		Workspace:      req.Target.Workspace,
 		WorkspaceLabel: req.Target.WorkspaceLabel,
 		Tab:            req.Target.Tab,
@@ -272,13 +275,17 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	msgs, _ := s.store.List()
-	writeJSON(w, http.StatusOK, api.ServerStatus{
+	status := api.ServerStatus{
 		OK:       true,
 		Backend:  s.engine.BackendName(),
 		Dir:      s.dir,
 		Uptime:   time.Since(s.started).Round(time.Second).String(),
 		Messages: len(msgs),
-	})
+	}
+	if backend, ok := s.engine.Backend.(interface{ ServerSelector() string }); ok {
+		status.ServerSelector = backend.ServerSelector()
+	}
+	writeJSON(w, http.StatusOK, status)
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
@@ -343,6 +350,19 @@ func (s *Server) handleReadPane(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"content": content})
 }
 
+func (s *Server) handleFocusPane(w http.ResponseWriter, r *http.Request) {
+	paneID := herdr.Qualify(r.URL.Query().Get("session"), r.PathValue("id"))
+	if err := s.engine.Backend.Focus(r.Context(), paneID); err != nil {
+		status := http.StatusInternalServerError
+		if herdr.PaneMissing(err) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func isNotFound(err error) bool {
 	return err != nil && (err.Error() == "message not found" || len(err.Error()) > 16 && err.Error()[:16] == "message not found")
 }
@@ -352,6 +372,7 @@ func toAPIMessage(m *model.Message) api.Message {
 		ID:              m.ID,
 		Title:           m.Title,
 		Content:         m.Content,
+		ReplyTo:         m.ReplyTo,
 		Target:          toAPITarget(m.Target),
 		Trigger:         toAPITrigger(m.Trigger),
 		Status:          string(m.Status),
@@ -373,6 +394,7 @@ func toAPIMessage(m *model.Message) api.Message {
 func toAPITarget(t model.Target) api.Target {
 	return api.Target{
 		Session:        t.Session,
+		SessionLabel:   t.SessionLabel,
 		Workspace:      t.Workspace,
 		WorkspaceLabel: t.WorkspaceLabel,
 		Tab:            t.Tab,
@@ -433,18 +455,24 @@ func toAPISnapshot(snap *herdr.Snapshot) api.SnapshotResponse {
 	panes := make([]api.Pane, len(snap.Panes))
 	for i, p := range snap.Panes {
 		panes[i] = api.Pane{
-			Session:        p.Session,
-			ID:             p.ID,
-			WorkspaceID:    p.WorkspaceID,
-			TabID:          p.TabID,
-			Label:          p.Label,
-			Agent:          p.Agent,
-			AgentStatus:    p.AgentStatus,
-			StateChangeSeq: p.StateChangeSeq,
-			Focused:        p.Focused,
-			Ordinal:        p.Ordinal,
-			WsLabel:        p.WsLabel,
-			TabLabel:       p.TabLabel,
+			Session:            p.Session,
+			SessionLabel:       p.SessionLabel,
+			ID:                 p.ID,
+			WorkspaceID:        p.WorkspaceID,
+			TabID:              p.TabID,
+			Label:              p.Label,
+			Agent:              p.Agent,
+			AgentStatus:        p.AgentStatus,
+			StateChangeSeq:     p.StateChangeSeq,
+			CompletionSeq:      p.CompletionSeq,
+			TerminalID:         p.TerminalID,
+			TerminalTitle:      p.TerminalTitle,
+			TerminalTitleClean: p.TerminalTitleClean,
+			AgentSession:       p.AgentSession,
+			Focused:            p.Focused,
+			Ordinal:            p.Ordinal,
+			WsLabel:            p.WsLabel,
+			TabLabel:           p.TabLabel,
 		}
 	}
 	sessions := make([]api.Session, len(snap.Sessions))
@@ -454,8 +482,11 @@ func toAPISnapshot(snap *herdr.Snapshot) api.SnapshotResponse {
 			Running:     s.Running,
 			Socket:      s.Socket,
 			Default:     s.Default,
+			Machine:     s.Machine,
+			Label:       s.Label,
 			FocusedPane: s.FocusedPane,
 			Err:         s.Err,
+			Pending:     s.Pending,
 		}
 	}
 	return api.SnapshotResponse{
@@ -475,6 +506,7 @@ func fromAPIMessage(a *api.Message) *model.Message {
 		ID:          a.ID,
 		Title:       a.Title,
 		Content:     a.Content,
+		ReplyTo:     a.ReplyTo,
 		Target:      fromAPITarget(a.Target),
 		Trigger:     fromAPITrigger(a.Trigger),
 		Status:      model.Status(a.Status),
@@ -497,6 +529,7 @@ func fromAPIMessage(a *api.Message) *model.Message {
 func fromAPITarget(t api.Target) model.Target {
 	return model.Target{
 		Session:        t.Session,
+		SessionLabel:   t.SessionLabel,
 		Workspace:      t.Workspace,
 		WorkspaceLabel: t.WorkspaceLabel,
 		Tab:            t.Tab,
@@ -513,4 +546,44 @@ func fromAPITrigger(t api.Trigger) model.Trigger {
 		SendAt:        t.SendAt,
 		SettleSeconds: t.SettleSeconds,
 	}
+}
+
+// maxAttachmentBytes bounds one pasted image. A screenshot is a few megabytes;
+// the cap is what stops a bad request from being read into memory without limit.
+const maxAttachmentBytes = 32 << 20
+
+var pngSignature = []byte("\x89PNG\r\n\x1a\n")
+
+// handleSaveAttachment stores a pasted image and answers with its path. The body
+// is the PNG itself rather than JSON: base64 would inflate a screenshot by a third
+// on the wire for no benefit, and the editor already has the bytes.
+//
+// No event is published. The message's own content has not changed yet — the
+// editor saves that when the user presses ctrl+s — so announcing an update here
+// would reload a list the user is in the middle of editing.
+func (s *Server) handleSaveAttachment(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, err := s.store.Get(id); err != nil {
+		status := http.StatusInternalServerError
+		if isNotFound(err) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAttachmentBytes))
+	if err != nil {
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
+		return
+	}
+	if !bytes.HasPrefix(data, pngSignature) {
+		writeError(w, http.StatusBadRequest, "attachment is not a PNG")
+		return
+	}
+	path, err := s.store.SaveAttachment(id, data)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, api.AttachmentResponse{Path: path})
 }

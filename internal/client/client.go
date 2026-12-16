@@ -104,6 +104,34 @@ func (c *Client) UpdateContent(ctx context.Context, id string, content string) (
 	return fromAPIMessage(&resp), nil
 }
 
+// SaveAttachment uploads the pasted image to the server and returns the path it
+// was stored at. The bytes travel as the PNG itself, not JSON: the shared post
+// helper encodes a body as JSON, which would base64 a screenshot for nothing.
+//
+// The path comes back from the server because that is where the file now lives —
+// with a remote TUI the clipboard is on this machine but the agent is on that one.
+func (c *Client) SaveAttachment(ctx context.Context, id string, data []byte) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST",
+		c.baseURL+"/api/messages/"+id+"/attachment", bytes.NewReader(data))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "image/png")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", readError(resp)
+	}
+	var out api.AttachmentResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	return out.Path, nil
+}
+
 func (c *Client) SendNow(ctx context.Context, id string) ([]scheduler.Event, error) {
 	var resp api.SendResult
 	if err := c.post(ctx, "/api/messages/"+id+"/send", nil, &resp); err != nil {
@@ -128,6 +156,7 @@ func (c *Client) SetTrigger(ctx context.Context, id string, kind model.TriggerKi
 func (c *Client) SetTarget(ctx context.Context, id string, target model.Target) (*model.Message, error) {
 	req := api.TargetRequest{Target: api.Target{
 		Session:        target.Session,
+		SessionLabel:   target.SessionLabel,
 		Workspace:      target.Workspace,
 		WorkspaceLabel: target.WorkspaceLabel,
 		Tab:            target.Tab,
@@ -161,11 +190,17 @@ func (c *Client) Snapshot(ctx context.Context) (*herdr.Snapshot, error) {
 }
 
 func (c *Client) BackendName() string {
-	var status api.ServerStatus
-	if err := c.get(context.Background(), "/api/status", &status); err != nil {
+	status, err := c.Status(context.Background())
+	if err != nil {
 		return "unknown"
 	}
 	return status.Backend
+}
+
+func (c *Client) Status(ctx context.Context) (api.ServerStatus, error) {
+	var status api.ServerStatus
+	err := c.get(ctx, "/api/status", &status)
+	return status, err
 }
 
 func (c *Client) LogRecords(ctx context.Context, n int) ([]scheduler.Record, string, error) {
@@ -203,6 +238,15 @@ func (c *Client) ReadPane(ctx context.Context, paneID string, lines int) (string
 		return "", err
 	}
 	return resp.Content, nil
+}
+
+func (c *Client) FocusPane(ctx context.Context, paneID string) error {
+	session, bare := herdr.SplitQualified(paneID)
+	path := "/api/panes/" + url.PathEscape(bare) + "/focus"
+	if session != "" {
+		path += "?session=" + url.QueryEscape(session)
+	}
+	return c.post(ctx, path, struct{}{}, nil)
 }
 
 func (c *Client) FilePath(id string) (string, error) {
@@ -341,6 +385,7 @@ func toAPIMessage(m *model.Message) api.Message {
 		ID:              m.ID,
 		Title:           m.Title,
 		Content:         m.Content,
+		ReplyTo:         m.ReplyTo,
 		Target:          toAPITarget(m.Target),
 		Trigger:         toAPITrigger(m.Trigger),
 		Status:          string(m.Status),
@@ -362,6 +407,7 @@ func toAPIMessage(m *model.Message) api.Message {
 func toAPITarget(t model.Target) api.Target {
 	return api.Target{
 		Session:        t.Session,
+		SessionLabel:   t.SessionLabel,
 		Workspace:      t.Workspace,
 		WorkspaceLabel: t.WorkspaceLabel,
 		Tab:            t.Tab,
@@ -385,6 +431,7 @@ func fromAPIMessage(a *api.Message) *model.Message {
 		ID:              a.ID,
 		Title:           a.Title,
 		Content:         a.Content,
+		ReplyTo:         a.ReplyTo,
 		Target:          fromAPITarget(a.Target),
 		Trigger:         fromAPITrigger(a.Trigger),
 		Status:          model.Status(a.Status),
@@ -406,6 +453,7 @@ func fromAPIMessage(a *api.Message) *model.Message {
 func fromAPITarget(t api.Target) model.Target {
 	return model.Target{
 		Session:        t.Session,
+		SessionLabel:   t.SessionLabel,
 		Workspace:      t.Workspace,
 		WorkspaceLabel: t.WorkspaceLabel,
 		Tab:            t.Tab,
@@ -467,18 +515,24 @@ func fromAPISnapshot(resp *api.SnapshotResponse) *herdr.Snapshot {
 	panes := make([]herdr.Pane, len(resp.Panes))
 	for i, p := range resp.Panes {
 		panes[i] = herdr.Pane{
-			Session:        p.Session,
-			ID:             p.ID,
-			WorkspaceID:    p.WorkspaceID,
-			TabID:          p.TabID,
-			Label:          p.Label,
-			Agent:          p.Agent,
-			AgentStatus:    p.AgentStatus,
-			StateChangeSeq: p.StateChangeSeq,
-			Focused:        p.Focused,
-			Ordinal:        p.Ordinal,
-			WsLabel:        p.WsLabel,
-			TabLabel:       p.TabLabel,
+			Session:            p.Session,
+			SessionLabel:       p.SessionLabel,
+			ID:                 p.ID,
+			WorkspaceID:        p.WorkspaceID,
+			TabID:              p.TabID,
+			Label:              p.Label,
+			Agent:              p.Agent,
+			AgentStatus:        p.AgentStatus,
+			StateChangeSeq:     p.StateChangeSeq,
+			CompletionSeq:      p.CompletionSeq,
+			TerminalID:         p.TerminalID,
+			TerminalTitle:      p.TerminalTitle,
+			TerminalTitleClean: p.TerminalTitleClean,
+			AgentSession:       p.AgentSession,
+			Focused:            p.Focused,
+			Ordinal:            p.Ordinal,
+			WsLabel:            p.WsLabel,
+			TabLabel:           p.TabLabel,
 		}
 	}
 	sessions := make([]herdr.Session, len(resp.Sessions))
@@ -488,8 +542,11 @@ func fromAPISnapshot(resp *api.SnapshotResponse) *herdr.Snapshot {
 			Running:     s.Running,
 			Socket:      s.Socket,
 			Default:     s.Default,
+			Machine:     s.Machine,
+			Label:       s.Label,
 			FocusedPane: s.FocusedPane,
 			Err:         s.Err,
+			Pending:     s.Pending,
 		}
 	}
 	return &herdr.Snapshot{

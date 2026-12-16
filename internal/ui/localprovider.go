@@ -65,6 +65,10 @@ func (p *LocalProvider) GetContent(_ context.Context, id string) (string, error)
 	return m.Content, nil
 }
 
+func (p *LocalProvider) SaveAttachment(_ context.Context, id string, data []byte) (string, error) {
+	return p.Store.SaveAttachment(id, data)
+}
+
 func (p *LocalProvider) UpdateContent(_ context.Context, id string, content string) (*model.Message, error) {
 	m, err := p.Store.Get(id)
 	if err != nil {

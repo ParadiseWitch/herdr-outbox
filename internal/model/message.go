@@ -138,6 +138,11 @@ type Target struct {
 	// session: ids are per-session counters, so two sessions can both own `w1:p1`,
 	// and an unqualified target must never match another session's pane.
 	Session string `yaml:"session,omitempty"`
+	// SessionLabel caches what that server was named when the message was aimed.
+	// A saved SSH machine stores a profile id in Session, which is the right thing
+	// to route by and the wrong thing to show; the label is the host, and it is the
+	// only way an offline listing can name the machine.
+	SessionLabel string `yaml:"session_label,omitempty"`
 	// Workspace/Tab/Pane are the address; the *Label fields cache what those ids
 	// were titled when the message was aimed, so a path still reads by name after
 	// the pane closes or herdr goes unreachable.
@@ -159,16 +164,24 @@ func (t Target) Empty() bool { return t.Pane == "" && t.Workspace == "" }
 // The session is included only when the target records one -- an empty Session
 // means the primary, whose name is not knowable offline.
 func (t Target) PathSegments(withSession bool) []string {
-	// One segment per level: the cached title if present, else the id, else skip.
+	if s := strings.TrimSpace(t.SessionLabel); withSession && s != "" {
+		return append([]string{s}, t.levelSegments()...)
+	}
+	if s := strings.TrimSpace(t.Session); withSession && s != "" {
+		return append([]string{s}, t.levelSegments()...)
+	}
+	return t.levelSegments()
+}
+
+// levelSegments is the workspace / tab / pane part of the path, each level the
+// cached title if present, else the id, else skipped.
+func (t Target) levelSegments() []string {
 	levels := [...]struct{ label, id string }{
 		{t.WorkspaceLabel, t.Workspace},
 		{t.TabLabel, t.Tab},
 		{t.PaneLabel, t.Pane},
 	}
-	segs := make([]string, 0, len(levels)+1)
-	if s := strings.TrimSpace(t.Session); withSession && s != "" {
-		segs = append(segs, s)
-	}
+	segs := make([]string, 0, len(levels))
 	for _, l := range levels {
 		s := strings.TrimSpace(l.label)
 		if s == "" {
@@ -192,6 +205,7 @@ func (t Target) Display() string {
 }
 
 type Message struct {
+	ReplyTo   string     `yaml:"reply_to,omitempty"`
 	ID        string     `yaml:"id"`
 	Title     string     `yaml:"title,omitempty"`
 	Target    Target     `yaml:"target"`

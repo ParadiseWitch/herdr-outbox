@@ -98,28 +98,8 @@ func (m *Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+b":
 		return m.scrollDetail(-m.detailHeight())
 
-	case "1":
-		m.filter.Status = filterAll
-		m.persistTab()
-		m.restoreCursor()
-		return m, nil
-	case "2":
-		m.filter.Status = filterDraft
-		m.persistTab()
-		m.restoreCursor()
-		return m, nil
-	case "3":
-		m.filter.Status = filterQueued
-		m.persistTab()
-		m.restoreCursor()
-		return m, nil
-	case "4":
-		m.filter.Status = filterScheduled
-		m.persistTab()
-		m.restoreCursor()
-		return m, nil
-	case "5":
-		m.filter.Status = filterSent
+	case "1", "2", "3", "4", "5":
+		m.filter.Status = [...]filterMode{filterAll, filterDraft, filterQueued, filterScheduled, filterSent}[key[0]-'1']
 		m.persistTab()
 		m.restoreCursor()
 		return m, nil
@@ -138,7 +118,7 @@ func (m *Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "r":
-		m.setNotice("刷新 herdr 状态中")
+		m.setNotice("正在刷新后端状态")
 		return m, tea.Batch(m.snapshotCmd(), m.stepCmdGuarded())
 
 	case "R":
@@ -198,6 +178,10 @@ func (m *Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "p":
 		if sel != nil {
+			if sel.ReplyTo != "" {
+				m.setNotice("回复绑定原会话，可用 y 克隆为普通消息后修改目标")
+				return m, nil
+			}
 			m.openTargetPicker(ctx, sel)
 		}
 		return m, nil
@@ -328,6 +312,7 @@ func targetOf(p herdr.Pane) model.Target { return p.Target() }
 func (m *Model) cloneMessage(src *model.Message) (tea.Model, tea.Cmd) {
 	dup := *src
 	dup.ID = ""
+	dup.ReplyTo = ""
 	dup.Status = model.StatusDraft
 	dup.SentAt = nil
 	dup.Attempts = 0
@@ -390,6 +375,16 @@ func (m *Model) sendNow(sel *model.Message) (tea.Model, tea.Cmd) {
 		m.setNotice("消息内容为空")
 		return m, nil
 	}
+	if m.sendNeedsTarget(sel) {
+		m.openTargetPicker(context.Background(), sel)
+		if m.mode == modeTargetPicker {
+			m.picker.forSend = true
+			m.picker.title = "选择发送目标"
+			m.setNotice("请选择发送目标，也可以按 p 单独更改目标")
+			return m, m.loadTreePreview()
+		}
+		return m, nil
+	}
 	if sel.Target.Pane == "" {
 		m.setNotice("未设置目标面板；按 p 选择")
 		return m, nil
@@ -403,6 +398,28 @@ func (m *Model) sendNow(sel *model.Message) (tea.Model, tea.Cmd) {
 		evs, err := m.provider.SendNow(context.Background(), id)
 		return sendDoneMsg{id: id, events: evs, err: err}
 	}
+}
+
+func (m *Model) sendNeedsTarget(msg *model.Message) bool {
+	if msg.ReplyTo != "" {
+		return false
+	}
+	if msg.Target.Pane == "" {
+		return true
+	}
+	if pane, ok := m.paneFor(msg); ok {
+		return m.isOwnPopup(pane)
+	}
+	if m.snapshot == nil || m.snapErr != nil {
+		return false
+	}
+	session := m.snapshot.SessionOf(msg.Target)
+	for _, entry := range m.snapshot.Sessions {
+		if entry.Name == session && entry.Err != "" {
+			return false
+		}
+	}
+	return true
 }
 
 type sendDoneMsg struct {

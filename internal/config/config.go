@@ -18,6 +18,8 @@ type EditorMode string
 const (
 	// EditorBuiltin edits inside the TUI with an in-app text area.
 	EditorBuiltin EditorMode = "builtin"
+	// EditorVim edits inside the TUI with GoEditor's Vim bindings.
+	EditorVim EditorMode = "vim"
 	// EditorExternal hands the terminal to $EDITOR / $VISUAL.
 	EditorExternal EditorMode = "external"
 )
@@ -40,6 +42,8 @@ func Path(dir string) string { return filepath.Join(dir, FileName) }
 // value as the default.
 func (c Config) ResolveEditor() EditorMode {
 	switch c.Editor {
+	case EditorVim:
+		return EditorVim
 	case EditorExternal:
 		return EditorExternal
 	case EditorBuiltin, "":
@@ -66,7 +70,7 @@ func Load(dir string) (Config, error) {
 	switch cfg.ResolveEditor() {
 	case EditorBuiltin:
 		if cfg.Editor != "" && cfg.Editor != EditorBuiltin {
-			return cfg, fmt.Errorf("unknown editor %q in %s; expected builtin or external", string(cfg.Editor), Path(dir))
+			return cfg, fmt.Errorf("unknown editor %q in %s; expected builtin, vim or external", string(cfg.Editor), Path(dir))
 		}
 	}
 	return cfg, nil
@@ -74,7 +78,7 @@ func Load(dir string) (Config, error) {
 
 // Write stores the config with a commented header so the file explains itself.
 func Write(dir string, cfg Config) error {
-	body := "# herdr-outbox 配置\n# editor: builtin 在 TUI 内编辑；external 使用 $EDITOR\n"
+	body := "# herdr-outbox 配置\n# editor: builtin 普通编辑；vim 使用 GoEditor；external 使用 $EDITOR\n"
 	out, err := yaml.Marshal(cfg)
 	if err != nil {
 		return err

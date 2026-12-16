@@ -7,6 +7,7 @@ package herdr
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strconv"
@@ -15,6 +16,20 @@ import (
 
 	"herdr-outbox/internal/model"
 )
+
+// AgentIdentity distinguishes terminals and agent sessions that reuse a pane.
+func (p Pane) AgentIdentity() string {
+	kind, locator := "terminal", p.TerminalID
+	if locator == "" {
+		kind, locator = "pane", p.ID
+	}
+	parts := []string{p.Session, kind, locator, p.Agent}
+	if p.AgentSession != nil {
+		parts = append(parts, p.AgentSession.Agent, p.AgentSession.Kind, p.AgentSession.Source, p.AgentSession.Value)
+	}
+	data, _ := json.Marshal(parts)
+	return string(data)
+}
 
 // Agent lifecycle states reported by herdr.
 const (
@@ -65,6 +80,16 @@ type Session struct {
 	Running bool   `json:"running"`
 	Socket  string `json:"socket_path"`
 	Default bool   `json:"default"`
+	// Machine is the saved herdr machine this row routes through: the profile id
+	// handed to `herdr --machine`. Non-empty marks an SSH remote, whose topology
+	// herdr only exposes through that flag; `session list` refuses `--machine`, so
+	// a remote can never arrive through the local roster.
+	Machine string `json:"machine,omitempty"`
+	// Label is the machine's own label, the readable form of a remote row. The
+	// name keys routing and stored targets, so it uses the profile id: a rename
+	// must not silently re-aim a message at whichever host owns the old label,
+	// and this keeps the row addressable while the label is what the tree shows.
+	Label string `json:"label,omitempty"`
 	// FocusedPane is this session's own focused pane, bare id. Each running
 	// session has one, so a merged snapshot cannot answer "the focused pane"
 	// without naming the session.
@@ -72,6 +97,95 @@ type Session struct {
 	// Err is why this session could not be read this round. An armed message
 	// aimed at it must hold, not be marked failed or "target gone".
 	Err string `json:"err,omitempty"`
+	// Pending says that Err is only "still reading": the read was started and is
+	// running, and this round refused to wait for it. It exists so a slow host is
+	// not reported as a broken one; routing and holds are unchanged.
+	Pending bool `json:"pending,omitempty"`
+}
+
+// machineSessionPrefix namespaces a saved machine's roster entry.
+const machineSessionPrefix = "ssh:"
+
+// MachineSessionName is the roster name of a saved machine: the prefix keeps a
+// remote's `w1:p1` from colliding with a local session's, because ids are
+// per-session counters and one namespace per server is the invariant every
+// qualified key in the outbox depends on.
+func MachineSessionName(machineID string) string {
+	return machineSessionPrefix + machineID
+}
+
+// MachineFromSessionName reads the machine id back out of an `ssh:` roster name.
+// A profile id is hex and a local session name is a directory name, so the prefix
+// is unambiguous.
+func MachineFromSessionName(session string) (string, bool) {
+	if !strings.HasPrefix(session, machineSessionPrefix) {
+		return "", false
+	}
+	id := strings.TrimPrefix(session, machineSessionPrefix)
+	return id, id != ""
+}
+
+// Remote reports a row read through `herdr --machine` instead of a local socket.
+func (s Session) Remote() bool { return s.Machine != "" }
+
+// Display names the row for a human: a remote reads by its machine label, a local
+// session by its name, the ambient single session by the tree's word for herdr.
+func (s Session) Display() string {
+	if s.Label != "" {
+		return s.Label
+	}
+	if s.Name == "" {
+		return "herdr"
+	}
+	return s.Name
+}
+
+// AddressableName is the label a remote pane can be addressed by, or "" when the
+// label cannot be one. A qualified id splits at its first slash, so a label holding
+// one (`team/box`) would make `team/box/w1:p3` name a session called `team`; the
+// label still displays, it just does not address.
+func (s Session) AddressableName() string {
+	if s.Machine == "" || s.Label == "" || strings.Contains(s.Label, "/") {
+		return ""
+	}
+	return s.Label
+}
+
+// ResolveRosterSession is the roster's own spelling of a session name: a name that
+// is already in the roster comes back unchanged, a machine's addressable label is
+// replaced by that machine's name, and anything else comes back as-is so it still
+// matches nothing rather than landing on some other server.
+//
+// An exact session name always wins over a label match: a local session named like
+// a remote's host must keep owning that spelling, or a message aimed at the local
+// one would be sent over SSH.
+func ResolveRosterSession(roster []Session, name string) string {
+	if name == "" {
+		return name
+	}
+	for _, s := range roster {
+		if s.Name == name {
+			return name
+		}
+	}
+	for _, s := range roster {
+		if s.AddressableName() == name {
+			return s.Name
+		}
+	}
+	return name
+}
+
+// ResolveSessionName accepts a machine's label as well as its roster name, so a
+// remote pane can be addressed as `192.168.6.153/w1:p3` instead of a 32-character
+// profile id. It only widens a lookup: see ResolveRosterSession for the rules,
+// which the routing layer applies to the same roster so the two can never disagree
+// about which spelling means which server.
+func (s *Snapshot) ResolveSessionName(name string) string {
+	if s == nil {
+		return name
+	}
+	return ResolveRosterSession(s.Sessions, name)
 }
 
 // SplitQualified reads `session/id`; the session name is a directory name, so it
@@ -155,21 +269,31 @@ type AgentSession struct {
 // Pane is a herdr terminal, enriched with the agent occupying it, if any.
 type Pane struct {
 	// Session is stamped by the reader: pane ids are per-session counters.
-	Session            string        `json:"-"`
-	ID                 string        `json:"pane_id"`
-	WorkspaceID        string        `json:"workspace_id"`
-	TabID              string        `json:"tab_id"`
-	Label              string        `json:"label"`
-	Agent              string        `json:"agent"`
-	AgentStatus        string        `json:"agent_status"`
-	AgentSession       *AgentSession `json:"agent_session"`
-	Cwd                string        `json:"cwd"`
-	Focused            bool          `json:"focused"`
-	Revision           int64         `json:"revision"`
-	StateChangeSeq     int64         `json:"state_change_seq"`
-	TerminalTitle      string        `json:"terminal_title"`
-	TerminalTitleClean string        `json:"terminal_title_stripped"`
-	TerminalID         string        `json:"terminal_id"`
+	Session string `json:"-"`
+	// SessionLabel is that session's display name when it differs from its name:
+	// a saved machine is named by profile id and labelled by host. The merge stamps
+	// it, so a remote pane reads by host in a path and stores a target that still
+	// names the host once herdr stops answering.
+	SessionLabel   string        `json:"-"`
+	ID             string        `json:"pane_id"`
+	WorkspaceID    string        `json:"workspace_id"`
+	TabID          string        `json:"tab_id"`
+	Label          string        `json:"label"`
+	Agent          string        `json:"agent"`
+	AgentStatus    string        `json:"agent_status"`
+	AgentSession   *AgentSession `json:"agent_session"`
+	Cwd            string        `json:"cwd"`
+	Focused        bool          `json:"focused"`
+	Revision       int64         `json:"revision"`
+	StateChangeSeq int64         `json:"state_change_seq"`
+	CompletionSeq  *uint64       `json:"completion_seq,omitempty"`
+	// A status report timestamp advances on repeated reports. Such backends
+	// require observing work before a newer idle report can count as completion.
+	CompletionRequiresWorking bool   `json:"-"`
+	CompletionStatusError     string `json:"-"`
+	TerminalTitle             string `json:"terminal_title"`
+	TerminalTitleClean        string `json:"terminal_title_stripped"`
+	TerminalID                string `json:"terminal_id"`
 
 	// Synthetic, filled in by Build: the owning workspace and tab labels, and the
 	// ordinal name such as qodercli-2. Cached on the pane so a path can be built
@@ -251,6 +375,7 @@ func (p Pane) Target() model.Target {
 		// Without the session, a pane picked in another session would be stored as
 		// an ambiguous id and later resolve against the primary session.
 		Session:        p.Session,
+		SessionLabel:   p.SessionLabel,
 		Workspace:      p.WorkspaceID,
 		WorkspaceLabel: p.WsLabel,
 		Tab:            p.TabID,
@@ -290,28 +415,43 @@ type Snapshot struct {
 	SeqUnavailable map[string]string `json:"seq_unavailable,omitempty"`
 }
 
-// SessionOf names the session a target points at. Every message written before
-// multi-session support has an empty Target.Session, which means the primary
-// session; anything that keys or filters by session must resolve through this
-// instead of reading the raw field, or those messages would land in a session no
-// tree row names.
+// SessionOf names the session a target points at, in the roster's own spelling.
+// Every message written before multi-session support has an empty Target.Session,
+// which means the primary session; anything that keys or filters by session must
+// resolve through this instead of reading the raw field, or those messages would
+// land in a session no tree row names. An address that carries its session inline
+// (`app/w1:p1`) counts when the field is blank, the same way the scheduler's routing
+// reads it. A remote addressed by machine label is answered with that machine's
+// roster name, so the key the tree builds and the key a filter compares are one
+// string.
 func (s *Snapshot) SessionOf(t model.Target) string {
-	if t.Session != "" {
-		return t.Session
+	name := t.Session
+	if name == "" {
+		name, _ = SplitQualified(t.Pane)
+	}
+	if name == "" {
+		if s == nil {
+			return ""
+		}
+		name = s.Primary
 	}
 	if s == nil {
-		return ""
+		return name
 	}
-	return s.Primary
+	return s.ResolveSessionName(name)
 }
 
 // QualifiedPane is the tree and filter key for a target: bare pane ids collide
-// across sessions, so the key always carries the session.
+// across sessions, so the key always carries the session. A target that already
+// spelled the session inline is split rather than prefixed again, because
+// `app/app/w1:p1` would key a row no tree ever renders and the filter would hide
+// the message instead of showing it.
 func (s *Snapshot) QualifiedPane(t model.Target) string {
 	if t.Pane == "" {
 		return ""
 	}
-	return Qualify(s.SessionOf(t), t.Pane)
+	_, bare := SplitQualified(t.Pane)
+	return Qualify(s.SessionOf(t), bare)
 }
 
 // MultiSession reports whether the roster names more than one session. Labels
@@ -363,6 +503,23 @@ func (s *Snapshot) PanePathSegments(t model.Target, withSession bool) []string {
 	return segs
 }
 
+// SessionLabel names a session for a human. A saved machine reads by its label,
+// because `ssh:<profile-id>` is a routing key rather than a host name; a local
+// session by its name; the ambient single session by the tree's word for herdr.
+func (s *Snapshot) SessionLabel(name string) string {
+	if s != nil {
+		for _, entry := range s.Sessions {
+			if entry.Name == name {
+				return entry.Display()
+			}
+		}
+	}
+	if name == "" {
+		return "herdr"
+	}
+	return name
+}
+
 // sessionLabel names the session level. A live pane's own session wins over the
 // target's, which may predate a move; an ambient session has no name, and the
 // tree calls it "herdr", so the path agrees.
@@ -371,10 +528,7 @@ func (s *Snapshot) sessionLabel(t model.Target, pane Pane, live bool) string {
 	if live {
 		name = pane.Session
 	}
-	if name == "" {
-		return "herdr"
-	}
-	return name
+	return s.SessionLabel(name)
 }
 
 // orID is a path level: the title if herdr has one, else the id.
@@ -442,6 +596,10 @@ func BuildSession(session string, workspaces []Workspace, tabs []Tab, panes []Pa
 		out[i].AgentStatus = a.AgentStatus
 		out[i].AgentSession = a.AgentSession
 		out[i].StateChangeSeq = a.StateChangeSeq
+		out[i].CompletionSeq = a.CompletionSeq
+		if a.TerminalID != "" {
+			out[i].TerminalID = a.TerminalID
+		}
 		out[i].Revision = a.Revision
 		if a.TerminalTitle != "" {
 			out[i].TerminalTitle = a.TerminalTitle
@@ -615,10 +773,11 @@ func (s *Snapshot) Tab(id string) (Tab, bool) {
 }
 
 // Resolve maps a stored target onto a live pane. The pane id may be qualified
-// (`app/w1:p1`); an unqualified target belongs to the primary session, because
-// pane ids are per-session counters and matching across sessions would deliver a
-// message into a different terminal that happens to share the id. Label and
-// ordinal fallbacks stay inside the resolved session too.
+// (`app/w1:p1`, or a remote by machine label `192.168.6.153/w1:p3`); an
+// unqualified target belongs to the primary session, because pane ids are
+// per-session counters and matching across sessions would deliver a message into a
+// different terminal that happens to share the id. Label and ordinal fallbacks stay
+// inside the resolved session too.
 func (s *Snapshot) Resolve(t model.Target) (Pane, bool) {
 	if s == nil {
 		return Pane{}, false
@@ -630,6 +789,7 @@ func (s *Snapshot) Resolve(t model.Target) (Pane, bool) {
 	if session == "" {
 		session = s.Primary
 	}
+	session = s.ResolveSessionName(session)
 	_, wsID := SplitQualified(t.Workspace)
 	wsMatch := func(p Pane) bool {
 		if p.Session != session {
@@ -645,6 +805,9 @@ func (s *Snapshot) Resolve(t model.Target) (Pane, bool) {
 			if p.ID == paneID && wsMatch(p) {
 				return p, true
 			}
+		}
+		if strings.HasPrefix(session, "rex:") && strings.HasPrefix(paneID, "block:") {
+			return Pane{}, false
 		}
 		for _, p := range s.Panes {
 			if strings.EqualFold(p.ID, paneID) && wsMatch(p) {
@@ -701,8 +864,17 @@ func (s *Snapshot) Resolve(t model.Target) (Pane, bool) {
 	return Pane{}, false
 }
 
-// ErrUnavailable means herdr could not be reached.
-var ErrUnavailable = errors.New("herdr is not reachable")
+// ErrUnavailable means the workspace backend could not be reached.
+var ErrUnavailable = errors.New("workspace backend is unavailable")
+
+// ErrReading marks a remote whose read is still running: the caller stopped
+// waiting for it, which is not the same claim as "this host does not answer". The
+// tree says 读取中 for one and 读取失败 for the other, because a user shown
+// "failed" on a host that is merely slow goes looking for a broken machine.
+var ErrReading = errors.New("远程机器仍在读取中")
+
+// StillReading reports a read that was abandoned while in flight.
+func StillReading(err error) bool { return errors.Is(err, ErrReading) }
 
 type CLIError struct {
 	Code    string

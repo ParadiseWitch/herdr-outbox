@@ -21,6 +21,11 @@ type DataProvider interface {
 	DeleteMessage(ctx context.Context, id string) error
 	GetContent(ctx context.Context, id string) (string, error)
 	UpdateContent(ctx context.Context, id string, content string) (*model.Message, error)
+	// SaveAttachment stores a pasted image for a message and returns the absolute
+	// path to put in the body. The bytes come from the clipboard on the machine
+	// running the TUI; where they land is the provider's business, because the path
+	// has to name a file the receiving agent can actually open.
+	SaveAttachment(ctx context.Context, id string, data []byte) (string, error)
 
 	SendNow(ctx context.Context, id string) ([]scheduler.Event, error)
 	SetTrigger(ctx context.Context, id string, kind model.TriggerKind, sendAt *time.Time) (*model.Message, error)

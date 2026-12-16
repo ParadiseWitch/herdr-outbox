@@ -59,6 +59,36 @@ func (s *Store) Path(id string) string {
 	return filepath.Join(s.Dir, SafeName(id)+".md")
 }
 
+// AttachmentDir is where pasted pictures live: beside the messages, in the same
+// directory a user can put into git, so a message and the image it points at
+// travel together and the path still resolves after a restart.
+func (s *Store) AttachmentDir() string {
+	return filepath.Join(s.Dir, "attachments")
+}
+
+// SaveAttachment writes a pasted image and returns its absolute path — absolute
+// because the body carrying it is handed to an agent whose working directory is
+// some project, not the outbox.
+//
+// The name carries the message id and a millisecond stamp: two pastes into one
+// message must not overwrite each other, and the file should still be traceable
+// to the message it belongs to when someone finds it in the directory.
+func (s *Store) SaveAttachment(id string, data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", errors.New("empty attachment")
+	}
+	dir := s.AttachmentDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("create attachments dir: %w", err)
+	}
+	name := SafeName(id) + "-" + time.Now().Format("20060102-150405.000") + ".png"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return "", fmt.Errorf("write attachment: %w", err)
+	}
+	return path, nil
+}
+
 // SafeName keeps an id that came from a frontmatter field or a filename from
 // escaping the outbox directory.
 func SafeName(id string) string {

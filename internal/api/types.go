@@ -1,9 +1,13 @@
 // Package api defines types shared between the herdr-outbox server and client.
 package api
 
-import "time"
+import (
+	"herdr-outbox/internal/herdr"
+	"time"
+)
 
 type Message struct {
+	ReplyTo   string     `json:"reply_to,omitempty"`
 	ID        string     `json:"id"`
 	Title     string     `json:"title,omitempty"`
 	Content   string     `json:"content"`
@@ -29,7 +33,9 @@ type Message struct {
 type Target struct {
 	// Session qualifies the pane: ids are per-session counters, so `w1:p1` in one
 	// session is a different terminal than `w1:p1` in another.
-	Session        string `json:"session,omitempty"`
+	Session string `json:"session,omitempty"`
+	// SessionLabel is the host a remote session reads by; the name is a profile id.
+	SessionLabel   string `json:"session_label,omitempty"`
 	Workspace      string `json:"workspace,omitempty"`
 	WorkspaceLabel string `json:"workspace_label,omitempty"`
 	// Tab is the level between workspace and pane; the labels cache what each id
@@ -70,11 +76,20 @@ type Session struct {
 	Running bool   `json:"running"`
 	Socket  string `json:"socket_path,omitempty"`
 	Default bool   `json:"default,omitempty"`
+	// Machine is a saved SSH machine's profile id; non-empty marks a remote row,
+	// which a remote TUI must be able to tell from a local session.
+	Machine string `json:"machine,omitempty"`
+	// Label is the readable name of a remote row; the tree shows it, the id routes.
+	Label string `json:"label,omitempty"`
 	// FocusedPane is this session's focused pane, bare id. Each running session
 	// has one, so "the focused pane" is only meaningful with a session named.
 	FocusedPane string `json:"focused_pane,omitempty"`
 	// Err is why the session could not be read this round.
 	Err string `json:"err,omitempty"`
+	// Pending says Err means "still reading", not "not answering": a remote read
+	// the merge stopped waiting for. Without it a remote TUI would call a slow
+	// host a failed one.
+	Pending bool `json:"pending,omitempty"`
 }
 
 type Workspace struct {
@@ -102,18 +117,27 @@ type Tab struct {
 }
 
 type Pane struct {
-	Session        string `json:"session,omitempty"`
-	ID             string `json:"pane_id"`
-	WorkspaceID    string `json:"workspace_id"`
-	TabID          string `json:"tab_id"`
-	Label          string `json:"label"`
-	Agent          string `json:"agent"`
-	AgentStatus    string `json:"agent_status"`
-	StateChangeSeq int64  `json:"state_change_seq"`
-	Focused        bool   `json:"focused"`
-	Ordinal        string `json:"ordinal,omitempty"`
-	WsLabel        string `json:"ws_label,omitempty"`
-	TabLabel       string `json:"tab_label,omitempty"`
+	Session string `json:"session,omitempty"`
+	// SessionLabel is that session's display name when it differs from the name: a
+	// remote TUI builds targets from these rows, so without it a machine pane picked
+	// over HTTP would store no host to read back.
+	SessionLabel       string              `json:"session_label,omitempty"`
+	ID                 string              `json:"pane_id"`
+	WorkspaceID        string              `json:"workspace_id"`
+	TabID              string              `json:"tab_id"`
+	Label              string              `json:"label"`
+	Agent              string              `json:"agent"`
+	AgentStatus        string              `json:"agent_status"`
+	StateChangeSeq     int64               `json:"state_change_seq"`
+	CompletionSeq      *uint64             `json:"completion_seq,omitempty"`
+	TerminalID         string              `json:"terminal_id,omitempty"`
+	TerminalTitle      string              `json:"terminal_title,omitempty"`
+	TerminalTitleClean string              `json:"terminal_title_stripped,omitempty"`
+	AgentSession       *herdr.AgentSession `json:"agent_session,omitempty"`
+	Focused            bool                `json:"focused"`
+	Ordinal            string              `json:"ordinal,omitempty"`
+	WsLabel            string              `json:"ws_label,omitempty"`
+	TabLabel           string              `json:"tab_label,omitempty"`
 }
 
 type SendResult struct {
@@ -146,11 +170,12 @@ type LogResponse struct {
 }
 
 type ServerStatus struct {
-	OK       bool   `json:"ok"`
-	Backend  string `json:"backend"`
-	Dir      string `json:"dir"`
-	Uptime   string `json:"uptime"`
-	Messages int    `json:"messages"`
+	OK             bool   `json:"ok"`
+	Backend        string `json:"backend"`
+	ServerSelector string `json:"server_selector,omitempty"`
+	Dir            string `json:"dir"`
+	Uptime         string `json:"uptime"`
+	Messages       int    `json:"messages"`
 }
 
 type UpdateRequest struct {
@@ -179,4 +204,11 @@ type ContentRequest struct {
 
 type ErrorResponse struct {
 	Error string `json:"error"`
+}
+
+// AttachmentResponse is where a pasted image landed. The path is absolute and
+// belongs to the machine that stored it — the machine a local session's agent
+// runs on, which is the only place the path means anything.
+type AttachmentResponse struct {
+	Path string `json:"path"`
 }

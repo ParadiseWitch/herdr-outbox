@@ -5,14 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/atotto/clipboard"
+	"github.com/charmbracelet/bubbles/textarea"
+	tea "github.com/charmbracelet/bubbletea"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/textarea"
-	tea "github.com/charmbracelet/bubbletea"
-
 	"herdr-outbox/internal/api"
+	"herdr-outbox/internal/clip"
 	"herdr-outbox/internal/config"
 	"herdr-outbox/internal/dataprovider"
 	"herdr-outbox/internal/herdr"
@@ -154,8 +155,8 @@ func (m *Model) scopeLabel() string {
 	case !m.scopeFollow:
 		return "全部会话"
 	}
-	if here, ok := m.currentPaneRef(); ok {
-		return "当前面板 " + m.targetLabel(here.Target())
+	if target := m.scopeTarget(); !target.Empty() {
+		return "当前面板 " + m.targetLabel(target)
 	}
 	return "全部会话"
 }
@@ -195,6 +196,16 @@ type (
 
 type tickMsg time.Time
 
+// PaneContext describes the launch location without coupling the TUI to either
+// terminal manager. A pinned pane remains the context even when a popup takes
+// focus or a snapshot is still loading.
+type PaneContext struct {
+	Pane        string
+	PopupPane   string
+	Pinned      bool
+	FollowFocus bool
+}
+
 type Options struct {
 	Store    *store.Store
 	Engine   *scheduler.Engine
@@ -205,13 +216,23 @@ type Options struct {
 	Editor config.EditorMode
 	// StatePath persists UI session state (last active tab) across runs. Empty disables persistence.
 	StatePath string
+	Backend   string
+	Launch    PaneContext
 }
 
 type Model struct {
-	provider dataprovider.DataProvider
-	sched    dataprovider.Scheduler
-	poll     time.Duration
-	eventCh  <-chan api.Event
+	provider       dataprovider.DataProvider
+	sched          dataprovider.Scheduler
+	poll           time.Duration
+	eventCh        <-chan api.Event
+	readClipboard  func(context.Context) (clip.Payload, error)
+	writeClipboard func(string) error
+
+	// editSel is the editor's selection, nil when nothing is selected. editScroll
+	// is the body's scroll offset, tracked on every render so that starting a
+	// selection does not move the text under the cursor.
+	editSel    *editSelection
+	editScroll int
 
 	width, height int
 	ready         bool
@@ -234,10 +255,11 @@ type Model struct {
 	deleteHold *model.Message
 	detailTop  int
 
-	// currentPane is the pane id this process was launched with (HERDR_PANE_ID).
-	// A popup has none: herdr clears the variable for popup commands, which is why
-	// "where am I" resolves through currentPaneRef rather than this field.
+	// The launch pane may differ from the physical terminal hosting the TUI.
 	currentPane string
+	popupPane   string
+	pinnedPane  bool
+	backend     string
 	// scopeFollow keeps the list limited to the pane the user is in, re-resolved
 	// on every snapshot. Clearing the filter turns following off and shows every
 	// session's messages.
@@ -251,6 +273,7 @@ type Model struct {
 
 	editorMode config.EditorMode
 	textarea   textarea.Model
+	vim        *vimEditor
 	editID     string
 	// editOriginal is the body as loaded, used to detect unsaved changes.
 	editOriginal       string
@@ -275,18 +298,23 @@ func New(opts Options) *Model {
 		prov = &LocalProvider{Store: opts.Store, Engine: opts.Engine}
 	}
 	m := &Model{
-		provider:    prov,
-		poll:        opts.Poll,
-		NoTimer:     opts.NoTimer,
-		editorMode:  config.Config{Editor: opts.Editor}.ResolveEditor(),
-		textarea:    newTextarea(),
-		currentPane: strings.TrimSpace(os.Getenv("HERDR_PANE_ID")),
-		statePath:   opts.StatePath,
+		provider:       prov,
+		readClipboard:  clip.Read,
+		writeClipboard: clipboard.WriteAll,
+		poll:           opts.Poll,
+		NoTimer:        opts.NoTimer,
+		editorMode:     config.Config{Editor: opts.Editor}.ResolveEditor(),
+		textarea:       newTextarea(),
+		currentPane:    opts.Launch.Pane,
+		popupPane:      opts.Launch.PopupPane,
+		pinnedPane:     opts.Launch.Pinned,
+		backend:        opts.Backend,
+		scopeFollow:    opts.Launch.FollowFocus || (opts.Launch.Pinned && opts.Launch.Pane != ""),
+		statePath:      opts.StatePath,
 	}
-	// Inside herdr the list starts limited to the pane the user is in. HERDR_ENV is
-	// what to test, not HERDR_PANE_ID: herdr sets it for popup commands as well,
-	// which is exactly the case where the pane id is withheld.
-	m.scopeFollow = os.Getenv("HERDR_ENV") == "1"
+	if m.backend == "" {
+		m.backend = "herdr"
+	}
 	m.filter.Status = m.loadLastTab()
 	if s, ok := prov.(dataprovider.Scheduler); ok {
 		m.sched = s
@@ -439,6 +467,10 @@ func (m *Model) snapshotCmd() tea.Cmd {
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case vimEventMsg:
+		return m.onVimEvent(msg)
+	case vimSavedMsg:
+		return m.onVimSaved(msg)
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.ready = true
@@ -493,7 +525,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.snapErr = nil
 		}
 		return m, nil
-
 	case sseEventMsg:
 		se := scheduler.Event{
 			Kind:      scheduler.EventKind(msg.event.Kind),
@@ -529,10 +560,39 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.setNotice("发送失败：" + msg.err.Error())
 		}
+		if msg.err != nil || (len(msg.events) > 0 && msg.events[len(msg.events)-1].Kind == scheduler.EventFailed) {
+			return m, tea.Batch(m.loadMsg(), m.snapshotCmd())
+		}
 		return m, m.loadMsg()
 
 	case editorDoneMsg:
 		return m.afterEdit(msg)
+
+	case editorPasteMsg:
+		if m.mode != modeEdit || msg.owner != m.vim || (msg.id != "" && msg.id != m.editID) {
+			return m, nil
+		}
+		if m.vim != nil {
+			cmd := m.insertVim(msg.insert, msg.block)
+			if msg.notice != "" {
+				m.setNotice(msg.notice)
+			}
+			return m, cmd
+		}
+		if msg.insert != "" {
+			text := msg.insert
+			// A path goes on its own line: appended to the end of a sentence it
+			// would read as part of it, and an agent would be handed a filename
+			// with prose stuck to the front. Prose pastes byte for byte.
+			if msg.block && m.textarea.LineInfo().CharOffset > 0 {
+				text = "\n" + text
+			}
+			m.textarea.InsertString(text)
+		}
+		if msg.notice != "" {
+			m.setNotice(msg.notice)
+		}
+		return m, nil
 
 	case remoteEditReadyMsg:
 		name, args := resolveEditor()
@@ -559,6 +619,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.editID = msg.id
 		m.editOriginal = msg.content
 		m.editConfirmDiscard = false
+		if m.editorMode == config.EditorVim {
+			return m, m.openVimEditor(msg.content)
+		}
 		m.textarea.SetValue(msg.content)
 		m.textarea.Focus()
 		m.sizeTextarea()
@@ -598,10 +661,15 @@ func (m *Model) appendEvents(evs []scheduler.Event) {
 func (m *Model) logResize() {}
 
 func (m *Model) visible() []*model.Message {
+	return m.visibleInTab(m.filter.Status)
+}
+
+func (m *Model) visibleInTab(tab filterMode) []*model.Message {
 	out := make([]*model.Message, 0, len(m.msgs))
 	panes := m.scopePanes()
+	query := strings.ToLower(m.filter.Query)
 	for _, msg := range m.msgs {
-		if m.filter.Status != filterAll && tabOf(msg) != m.filter.Status {
+		if tab != filterAll && tabOf(msg) != tab {
 			continue
 		}
 		// Keys are qualified: two sessions can each own `w1:p1`, and a bare id
@@ -609,12 +677,11 @@ func (m *Model) visible() []*model.Message {
 		if panes != nil && !panes[m.snapshot.QualifiedPane(msg.Target)] {
 			continue
 		}
-		if m.filter.Query != "" {
-			q := strings.ToLower(m.filter.Query)
+		if query != "" {
 			// Search the live pane name as well, so a query that matches what the
 			// terminal is titled finds the message aimed at it.
 			haystack := strings.ToLower(msg.Title + " " + msg.Content + " " + msg.Target.Display() + " " + m.targetDisplay(msg))
-			if !strings.Contains(haystack, q) {
+			if !strings.Contains(haystack, query) {
 				continue
 			}
 		}
@@ -634,10 +701,22 @@ func (m *Model) scopePanes() map[string]bool {
 	if !m.scopeFollow {
 		return nil
 	}
-	if here, ok := m.currentPaneRef(); ok {
-		return map[string]bool{here.QualifiedID(): true}
+	if target := m.scopeTarget(); !target.Empty() {
+		return map[string]bool{m.snapshot.QualifiedPane(target): true}
 	}
 	return nil
+}
+
+func (m *Model) scopeTarget() model.Target {
+	if pane, ok := m.currentPaneRef(); ok {
+		return pane.Target()
+	}
+	// Preserve the scope of a known pane while topology is loading.
+	if m.pinnedPane {
+		session, pane := herdr.SplitQualified(m.currentPane)
+		return model.Target{Session: session, Pane: pane}
+	}
+	return model.Target{}
 }
 
 func (m *Model) selected() *model.Message {
@@ -712,17 +791,16 @@ func (m *Model) paneForTarget(t model.Target) (herdr.Pane, bool) {
 	return m.snapshot.Resolve(t)
 }
 
-// currentPaneRef is the one definition of "the pane the user is in": the primary
-// session's focused pane in the latest snapshot. The default scope and the 当前
-// tab both read it, so the two can never disagree.
+// currentPaneRef returns the pane used for the default scope.
 //
-// A popup has no pane identity of its own — herdr clears HERDR_PANE_ID for popup
-// commands — and a popup is not a pane of the layout, so opening one leaves the
-// underlying focused pane untouched. That pane is what "the pane before the popup
-// opened" means here, which is why following focus works from a popup at all.
+// When the terminal manager provides the pane beneath a popup, the launcher pins
+// it. Otherwise a popup follows the workspace focus reported by the backend.
 func (m *Model) currentPaneRef() (herdr.Pane, bool) {
 	if m.snapshot == nil {
 		return herdr.Pane{}, false
+	}
+	if m.pinnedPane {
+		return m.snapshot.Pane(m.currentPane)
 	}
 	if pane, ok := m.snapshot.Focused(); ok {
 		return pane, true
@@ -738,6 +816,15 @@ func (m *Model) currentPaneRef() (herdr.Pane, bool) {
 // the user last clicked, and a message aimed somewhere else on first write is the
 // more expensive mistake.
 func (m *Model) defaultTarget() model.Target {
+	if m.pinnedPane {
+		if m.snapshot == nil {
+			return m.scopeTarget()
+		}
+		if pane, ok := m.currentPaneRef(); ok {
+			return pane.Target()
+		}
+		return model.Target{}
+	}
 	if pane, ok := m.snapshot.Pane(m.currentPane); ok {
 		return pane.Target()
 	}

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -256,4 +257,57 @@ func TestNewFromQueueWithPaneQueuesDirectly(t *testing.T) {
 		}
 	}
 	t.Fatal("new message not found")
+}
+
+// The rank badge used to turn into a bare "#21" past ⑳: three cells where every
+// other row has one, so that row's title started two columns over and its meta line
+// no longer lined up with it. Ranks now stay badged — round while one cell holds the
+// number, pointed after — and the gutter follows the badge instead of the other way
+// round.
+func TestRankBadgeStaysBadgedPastTwenty(t *testing.T) {
+	m, _, _ := newTestModel(t, 120, 40)
+	m.scopeFollow = false
+	m.filter.Status = filterAll
+	// Twenty-one queued messages on one pane: ranks 1..21, crossing the boundary.
+	ids := make([]string, 0, 21)
+	for i := range 21 {
+		ids = append(ids, putQueued(t, m, fmt.Sprintf("排队 %02d", i+1), i+1).ID)
+	}
+	m.reload(t)
+
+	var round, pointed int
+	for _, id := range ids {
+		msg := findMsg(m, id)
+		rows := m.listRows(msg, 60, false)
+		// Every row of the entry, badge width whatever it is, must still fill the
+		// frame exactly: the panel divider is positioned off this number.
+		for _, r := range rows {
+			if w := ansi.StringWidth(r); w != 59 {
+				t.Fatalf("row width = %d, want 59 for %q: %q", w, msg.Summary(), r)
+			}
+		}
+		// The meta line's indent is the gutter: a wider badge must push it out by
+		// exactly the same amount, or the two lines of one entry start apart.
+		meta := ansi.Strip(rows[1])
+		wantGutter := ansi.StringWidth(circled(m.queueRank(msg))) + 2
+		if got := len(meta) - len(strings.TrimLeft(meta, " ")); got != wantGutter {
+			t.Fatalf("meta indent = %d cells, want %d for badge %q: %q",
+				got, wantGutter, circled(m.queueRank(msg)), rows[1])
+		}
+		switch {
+		case strings.HasPrefix(rows[0], "‹"):
+			pointed++
+			if !strings.Contains(rows[0], "21") {
+				t.Fatalf("pointed badge without its number: %q", rows[0])
+			}
+		default:
+			round++
+			if strings.Contains(rows[0], "#") {
+				t.Fatalf("rank badge fell back to a bare #: %q", rows[0])
+			}
+		}
+	}
+	if round != 20 || pointed != 1 {
+		t.Fatalf("round = %d, pointed = %d; want 20 round and 1 pointed", round, pointed)
+	}
 }
